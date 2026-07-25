@@ -46,6 +46,11 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN"),
     )
 
+    # --- Skills ----------------------------------------------------------------
+    # Optional. Unset simply means the agent drafts the message as a file instead of
+    # posting it, so a demo works with no Slack workspace at all.
+    slack_webhook_url: str = Field(default="", alias="SLACK_WEBHOOK_URL")
+
     # --- Agent -----------------------------------------------------------------
     model: str = Field(default="claude-sonnet-5", alias="ATRIUM_MODEL")
     detector_model: str = Field(default="gpt-5-mini", alias="ATRIUM_DETECTOR_MODEL")
