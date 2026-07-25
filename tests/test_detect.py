@@ -414,3 +414,50 @@ async def test_concurrent_space_isolation(store):
     assert len(results_b) == 1
     assert results_a[0].space_id == "spaceA"
     assert results_b[0].space_id == "spaceB"
+
+
+# ---------------------------------------------------------------------------
+# Telling the model what it already found
+# ---------------------------------------------------------------------------
+
+
+async def test_known_titles_are_sent_to_the_model_on_later_passes(store):
+    """The window is cumulative, so later passes must name what was already captured.
+
+    Without this the model re-reads old conversation and re-proposes the same work in
+    fresh wording, which the exact-match dedupe cannot catch.
+    """
+    prompts: list[str] = []
+
+    async def stub(text: str) -> str:
+        prompts.append(text)
+        return _GOOD_JSON
+
+    detector = ActionItemDetector(store=store, extract_fn=stub)
+    settings = get_settings()
+    space = "space_known_titles"
+
+    for i in range(settings.max_events_before_detect):
+        await detector.offer(_event(f"Please chart the Q3 sales by region {i}", space_id=space))
+    for i in range(settings.max_events_before_detect):
+        await detector.offer(_event(f"Still talking about Q3 {i}", space_id=space))
+
+    assert len(prompts) == 2
+    assert "ALREADY CAPTURED" not in prompts[0], "nothing captured yet on the first pass"
+    assert "ALREADY CAPTURED" in prompts[1]
+    assert "Create Q3 sales chart" in prompts[1]
+
+
+def test_known_items_block_is_omitted_when_nothing_captured():
+    from atrium.detect.detector import _with_known_items
+
+    assert _with_known_items("Alice: hello", []) == "Alice: hello"
+
+
+def test_known_items_block_lists_every_title():
+    from atrium.detect.detector import _with_known_items
+
+    out = _with_known_items("Alice: hello", ["Write the runbook", "Post to Slack"])
+    assert "Alice: hello" in out
+    assert "- Write the runbook" in out
+    assert "- Post to Slack" in out

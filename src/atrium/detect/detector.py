@@ -223,6 +223,25 @@ _TWO_HOURS_MS = 2 * 60 * 60 * 1000
 _SETUP_TIMEOUT_S = 90.0
 
 
+def _with_known_items(transcript: str, titles: list[str]) -> str:
+    """Append already-captured titles so the model stops re-proposing the same work.
+
+    The deterministic dedupe downstream only catches identical wording, so the model
+    has to be told explicitly; a reworded repeat would otherwise sail straight through.
+    """
+    if not titles:
+        return transcript
+    listed = "\n".join(f"- {t}" for t in titles)
+    return (
+        f"{transcript}\n\n"
+        "---\n"
+        "ALREADY CAPTURED — these were extracted from earlier in this same conversation "
+        "and are already being handled. Do NOT emit them again, even reworded or split "
+        "differently. Emit only genuinely new requests:\n"
+        f"{listed}"
+    )
+
+
 class ActionItemDetector:
     def __init__(
         self,
@@ -270,8 +289,21 @@ class ActionItemDetector:
             transcript = window.transcript()
             window.mark_analyzed()
 
+            # The window is cumulative while the trigger is incremental: each pass re-sends
+            # conversation that earlier passes already mined. Left alone the model happily
+            # re-emits the same request in fresh wording, which slips past the exact-match
+            # dedupe below and spawns a second agent for work already underway.
+            since_ms = now_ms() - _TWO_HOURS_MS
             try:
-                raw = await self._extract_fn(transcript)
+                known_titles = await self._store.recent_action_item_titles(
+                    space_id, since_ms=since_ms
+                )
+            except Exception:
+                log.exception("could not fetch known titles for space %s", space_id)
+                known_titles = []
+
+            try:
+                raw = await self._extract_fn(_with_known_items(transcript, known_titles))
             except Exception:
                 log.exception("extraction failed for space %s", space_id)
                 return []
@@ -282,7 +314,6 @@ class ActionItemDetector:
             items = [i for i in items if i.confidence >= self._settings.min_confidence]
 
             # 2. Dedupe against recent items already in store (2-hour window)
-            since_ms = now_ms() - _TWO_HOURS_MS
             try:
                 recent_keys = await self._store.recent_dedupe_keys(space_id, since_ms=since_ms)
             except Exception:
