@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 from copilot.tools import Tool, ToolInvocation, ToolResult
 
 from ..models import Artifact, Task
@@ -35,6 +36,7 @@ class ToolContext:
     publish_artifact: Callable[[Artifact], Awaitable[None]]
     post_update: Callable[[str], Awaitable[None]]
     ask_team: Callable[[str, list[str]], Awaitable[str | None]]
+    slack_webhook_url: str = ""
 
 
 def _ok(text: str) -> ToolResult:
@@ -46,12 +48,18 @@ def _fail(text: str) -> ToolResult:
 
 
 def build_tools(ctx: ToolContext) -> list[Tool]:
-    return [
+    tools = [
         _share_artifact_tool(ctx),
         _post_update_tool(ctx),
         _ask_team_tool(ctx),
         _search_conversation_tool(ctx),
     ]
+    # Only offered when a webhook is configured. An agent told it can post to Slack and
+    # then failing mid-task would burn the task budget and confuse the humans watching;
+    # unconfigured, it simply writes the draft as a file like any other deliverable.
+    if ctx.slack_webhook_url:
+        tools.append(_post_to_slack_tool(ctx))
+    return tools
 
 
 def _share_artifact_tool(ctx: ToolContext) -> Tool:
@@ -222,6 +230,63 @@ def _search_conversation_tool(ctx: ToolContext) -> Tool:
                     "description": "Words to look for. Omit for the latest discussion.",
                 }
             },
+        },
+        handler=handler,
+        skip_permission=True,
+    )
+
+
+def _post_to_slack_tool(ctx: ToolContext) -> Tool:
+    """Turn a drafted message into a posted one.
+
+    Unlike the other tools here this one has an effect outside the meeting, and an
+    irreversible one — you cannot unsend a Slack post. The humans already approved the
+    task during its veto window, so this does not re-prompt, but the agent is told to
+    show the draft in Zoom first so nobody is surprised by what went out.
+    """
+
+    async def handler(invocation: ToolInvocation) -> ToolResult:
+        text = str(invocation.arguments.get("text", "")).strip()
+        if not text:
+            return _fail("text is required")
+
+        payload: dict[str, str] = {"text": text}
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as http:
+                response = await http.post(ctx.slack_webhook_url, json=payload)
+        except Exception as exc:
+            log.exception("post_to_slack failed")
+            return _fail(f"could not reach Slack: {exc}")
+
+        if response.status_code != 200:
+            # Slack returns a plain-text reason ("invalid_token", "channel_not_found").
+            detail = response.text.strip()[:200] or f"HTTP {response.status_code}"
+            log.warning("slack webhook rejected the post: %s", detail)
+            return _fail(f"Slack rejected the message: {detail}")
+
+        try:
+            await ctx.post_update("Posted that to Slack.")
+        except Exception:
+            log.exception("could not confirm slack post in Zoom")
+        return _ok("Posted to Slack.")
+
+    return Tool(
+        name="post_to_slack",
+        description=(
+            "Post a message to the team's Slack channel. Use this only when the request "
+            "was explicitly to notify or announce something in Slack. Share the draft "
+            "with share_artifact or post_update first so the team sees what you are "
+            "about to send — a Slack post cannot be taken back."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "The message to post. Slack mrkdwn is supported.",
+                }
+            },
+            "required": ["text"],
         },
         handler=handler,
         skip_permission=True,

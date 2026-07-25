@@ -154,6 +154,7 @@ class AgentRunner:
             publish_artifact=lambda artifact: self._on_artifact(task, artifact, bridge, harvester),
             post_update=lambda text: bridge.post_update(task, text),
             ask_team=lambda question, choices: bridge.ask_team(task, question, choices),
+            slack_webhook_url=self._settings.slack_webhook_url,
         )
 
         session = None
