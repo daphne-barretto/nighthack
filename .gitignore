@@ -24,3 +24,6 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# Generated per-machine: contains whichever public HTTPS URL you tunnelled with
+addin/manifest.xml

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nighthack — shared deck agent</title>
+    <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+    <link rel="stylesheet" href="taskpane.css" />
+  </head>
+  <body>
+    <!-- Join -->
+    <section id="join" class="pane">
+      <h1>Nighthack</h1>
+      <p class="lede">One deck. One agent. Everybody talking to it at once.</p>
+      <label for="name">Your name</label>
+      <input id="name" type="text" placeholder="e.g. Daphne" autocomplete="off" />
+      <button id="joinBtn" class="primary">Join the room</button>
+      <p id="joinHint" class="hint"></p>
+    </section>
+
+    <!-- Room -->
+    <section id="room" class="pane hidden">
+      <header id="statusBar">
+        <div class="statusRow">
+          <span id="statusDot" class="dot idle"></span>
+          <span id="statusText">Idle</span>
+        </div>
+        <div id="queue" class="queue"></div>
+        <div id="people" class="people"></div>
+      </header>
+
+      <!-- Contradictory instructions: the agent stops and asks, instead of silently
+           obeying whoever typed most recently. -->
+      <div id="conflict" class="conflict hidden">
+        <div class="conflictTitle">⚠️ Conflicting instructions</div>
+        <div id="conflictBody" class="conflictBody"></div>
+        <div class="conflictActions">
+          <button id="chooseA" class="choice"></button>
+          <button id="chooseB" class="choice"></button>
+          <button id="chooseBoth" class="choice ghost">Apply both</button>
+        </div>
+      </div>
+
+      <div id="messages" class="messages"></div>
+
+      <form id="composer" class="composer">
+        <input id="input" type="text" placeholder="Ask the shared agent…" autocomplete="off" />
+        <button type="submit" class="primary">Send</button>
+      </form>
+      <p id="footer" class="footer"></p>
+    </section>
+
+    <script type="module" src="taskpane.js"></script>
+  </body>
+</html>
