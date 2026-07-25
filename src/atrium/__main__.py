@@ -62,7 +62,7 @@ async def preflight_models(settings) -> None:
     exception inside the detector or agent runner — the pipeline just goes
     quiet, which is the hardest possible failure to debug live in a meeting.
     """
-    client = CopilotClient()
+    client = CopilotClient(**settings.copilot_auth_kwargs())
     try:
         async with asyncio.timeout(120):
             await client.start()

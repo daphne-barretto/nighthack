@@ -86,7 +86,7 @@ class AgentRunner:
     async def client(self) -> Any:
         async with self._client_lock:
             if self._client is None:
-                client = CopilotClient()
+                client = CopilotClient(**self._settings.copilot_auth_kwargs())
                 await client.start()
                 self._client = client
             return self._client
