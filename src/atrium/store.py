@@ -241,6 +241,18 @@ class Store:
             rows = await cur.fetchall()
         return {r["dedupe_key"] for r in rows if r["dedupe_key"]}
 
+    async def recent_action_item_titles(
+        self, space_id: str, since_ms: int, limit: int = 20
+    ) -> list[str]:
+        """Titles of recent items, newest last, for telling the detector what it already found."""
+        async with self.db.execute(
+            "SELECT title FROM action_items WHERE space_id = ? AND created_at >= ?"
+            " ORDER BY created_at DESC LIMIT ?",
+            (space_id, since_ms, limit),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [r["title"] for r in reversed(rows) if r["title"]]
+
     # -- tasks --------------------------------------------------------------
 
     async def save_task(self, task: Task) -> None:
