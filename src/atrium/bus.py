@@ -53,18 +53,40 @@ class EventBus:
 
     @contextlib.contextmanager
     def subscription(self):
-        queue: asyncio.Queue = asyncio.Queue()
-        self._queues.append(queue)
+        queue = self.subscribe()
         try:
             yield queue
         finally:
-            with contextlib.suppress(ValueError):
-                self._queues.remove(queue)
+            self.unsubscribe(queue)
+
+    def subscribe(self) -> asyncio.Queue:
+        """Register a queue immediately, without waiting to be iterated.
+
+        ``stream()`` only subscribes when the generator is first driven, so a
+        consumer started with ``create_task`` misses everything published before
+        its first scheduling slot — i.e. the opening moments of a meeting.
+        Callers that must not miss events subscribe eagerly with this.
+        """
+        queue: asyncio.Queue = asyncio.Queue()
+        self._queues.append(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue) -> None:
+        with contextlib.suppress(ValueError):
+            self._queues.remove(queue)
 
     async def stream(self) -> AsyncIterator[Any]:
         with self.subscription() as queue:
             while True:
                 yield await queue.get()
+
+    async def drain(self, queue: asyncio.Queue) -> AsyncIterator[Any]:
+        """Consume from a queue obtained via :meth:`subscribe`."""
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            self.unsubscribe(queue)
 
     # -- named topics (used for task-scoped signalling) ---------------------
 

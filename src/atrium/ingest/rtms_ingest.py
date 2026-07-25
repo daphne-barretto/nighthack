@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from atrium.bus import EventBus
-from atrium.models import ConversationEvent, EventKind, Source, now_ms
+from atrium.models import ConversationEvent, DeskshareFrame, EventKind, Source, now_ms
 from atrium.settings import Settings, get_settings
 
 log = logging.getLogger(__name__)
@@ -230,6 +230,9 @@ class RtmsIngest:
                         return  # identical to previous frame — skip
                     self._last_frame_hash[space_id] = frame_hash
                     self._deskshare_buffers[space_id].append(frame)
+                # This runs on a native RTMS poll thread, so the only safe way
+                # onto the asyncio loop is publish_threadsafe.
+                self._bus.publish_threadsafe(DeskshareFrame(space_id=space_id, data=frame))
             except Exception:
                 log.exception("error in on_deskshare_data callback")
 

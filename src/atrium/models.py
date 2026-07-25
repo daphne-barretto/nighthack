@@ -176,3 +176,17 @@ class Space(BaseModel):
     meeting_uuid: str | None = None
     meeting_live: bool = False
     created_at: int = Field(default_factory=now_ms)
+
+
+class DeskshareFrame(BaseModel):
+    """A screen-share still, published on the same bus as conversation events.
+
+    Lives here rather than in the orchestrator so ingest can publish one without
+    importing the orchestrator (which would be a cycle).
+    """
+
+    model_config = {"arbitrary_types_allowed": True}
+
+    space_id: str
+    data: bytes
+    ts: int = Field(default_factory=now_ms)

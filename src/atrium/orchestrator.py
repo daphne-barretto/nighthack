@@ -28,6 +28,7 @@ from .models import (
     ActionItem,
     Artifact,
     ConversationEvent,
+    DeskshareFrame,
     EventKind,
     Source,
     Space,
@@ -40,15 +41,6 @@ from .store import Store
 from .surfaces.base import Surface
 
 log = logging.getLogger(__name__)
-
-
-@dataclass
-class DeskshareFrame:
-    """A screen-share still, published on the same bus as conversation events."""
-
-    space_id: str
-    data: bytes
-    ts: int = field(default_factory=now_ms)
 
 
 @dataclass
@@ -90,11 +82,16 @@ class Orchestrator:
         self._pending: dict[str, _Pending] = {}
         self._workers: set[asyncio.Task] = set()
         self._frames: dict[str, list[bytes]] = {}
+        self._queued: dict[str, list[ActionItem]] = {}
 
     # -- lifecycle ----------------------------------------------------------
 
     async def start(self) -> None:
-        self._spawn(self._consume_events(), name="orchestrator-consume")
+        # Subscribe before returning: if we let the consumer task subscribe when
+        # it first runs, everything published between start() and that first
+        # scheduling slot is lost.
+        queue = self._bus.subscribe()
+        self._spawn(self._consume_events(queue), name="orchestrator-consume")
         log.info("orchestrator started")
 
     async def stop(self) -> None:
@@ -113,8 +110,8 @@ class Orchestrator:
 
     # -- ingest -------------------------------------------------------------
 
-    async def _consume_events(self) -> None:
-        async for event in self._bus.stream():
+    async def _consume_events(self, queue: asyncio.Queue) -> None:
+        async for event in self._bus.drain(queue):
             try:
                 await self.handle_event(event)
             except Exception:
@@ -173,9 +170,37 @@ class Orchestrator:
     async def _propose(self, item: ActionItem) -> None:
         active = await self._store.active_task_count(item.space_id)
         if active >= self._settings.max_concurrent_tasks:
-            log.info("at concurrency cap for %s; skipping %r", item.space_id, item.title)
+            # Never drop a request. In a busy meeting several asks land at once,
+            # and silently discarding the later ones is the worst possible
+            # behaviour — the humans have no idea it was ignored.
+            queue = self._queued.setdefault(item.space_id, [])
+            if any(q.dedupe_key() == item.dedupe_key() for q in queue):
+                return
+            queue.append(item)
+            log.info(
+                "at concurrency cap for %s; queued %r (%d waiting)",
+                item.space_id,
+                item.title,
+                len(queue),
+            )
+            await self._surface.post_text(
+                item.space_id, f"⏳ Queued: {item.title} (agent busy)", None
+            )
             return
 
+        await self._start_proposal(item)
+
+    async def _drain_queue(self, space_id: str) -> None:
+        """Promote queued items as capacity frees up."""
+        queue = self._queued.get(space_id)
+        if not queue:
+            return
+        active = await self._store.active_task_count(space_id)
+        while queue and active < self._settings.max_concurrent_tasks:
+            await self._start_proposal(queue.pop(0))
+            active += 1
+
+    async def _start_proposal(self, item: ActionItem) -> None:
         task = Task(
             space_id=item.space_id,
             action_item_id=item.id,
@@ -207,6 +232,7 @@ class Orchestrator:
             await self._surface.post_text(
                 item.space_id, f"🛑 Cancelled: {item.title}", task.thread_id
             )
+            await self._drain_queue(item.space_id)
             return
 
         # Use the possibly-edited brief.
@@ -347,6 +373,8 @@ class _Bridge(TaskBridge):
             artifact_urls=urls,
             thread_id=self._thread(),
         )
+        # Capacity just freed up — promote anything that was waiting.
+        await self._orch._drain_queue(task.space_id)
 
     async def on_tool_start(self, task: Task, tool_name: str, detail: str) -> None:
         progress = getattr(self._surface, "post_agent_progress", None)
