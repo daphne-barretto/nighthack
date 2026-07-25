@@ -329,7 +329,7 @@ class ActionItemDetector:
         # model would otherwise stall the whole detection loop silently.
         async with asyncio.timeout(_SETUP_TIMEOUT_S):
             if self._client is None:
-                client = CopilotClient()
+                client = CopilotClient(**self._settings.copilot_auth_kwargs())
                 await client.start()
                 self._client = client
 

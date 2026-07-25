@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +37,15 @@ class Settings(BaseSettings):
     port: int = Field(default=8080, alias="ATRIUM_PORT")
     public_url: str = Field(default="http://localhost:8080", alias="ATRIUM_PUBLIC_URL")
 
+    # --- Copilot auth ----------------------------------------------------------
+    # Lets the daemon run as one fixed Copilot account instead of whichever user happens
+    # to be logged into the host. Collaborators reach the agent through Zoom, so only
+    # this process ever authenticates. Unset falls back to the machine's CLI login.
+    github_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN"),
+    )
+
     # --- Agent -----------------------------------------------------------------
     model: str = Field(default="claude-sonnet-5", alias="ATRIUM_MODEL")
     detector_model: str = Field(default="gpt-5-mini", alias="ATRIUM_DETECTOR_MODEL")
@@ -56,6 +65,16 @@ class Settings(BaseSettings):
     approval_timeout_seconds: int = Field(default=120, alias="ATRIUM_APPROVAL_TIMEOUT")
     max_artifact_bytes: int = Field(default=20 * 1024 * 1024, alias="ATRIUM_MAX_ARTIFACT_BYTES")
     deskshare_buffer: int = Field(default=4, alias="ATRIUM_DESKSHARE_BUFFER")
+
+    def copilot_auth_kwargs(self) -> dict[str, object]:
+        """Keyword arguments pinning :class:`CopilotClient` to the service account.
+
+        Returns an empty dict when no token is configured so local development keeps
+        using the developer's own `copilot` CLI login.
+        """
+        if not self.github_token:
+            return {}
+        return {"github_token": self.github_token, "use_logged_in_user": False}
 
     @property
     def team_chat_enabled(self) -> bool:
