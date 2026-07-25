@@ -146,6 +146,29 @@ def test_transcript_limit():
     assert "Message number 4" in lines[-1]
 
 
+def test_transcript_for_detection_only_offers_new_lines():
+    """Already-analyzed speech is context only — never eligible for extraction."""
+    w = ConversationWindow("s1")
+    w.add(_event("Please plot the Q3 chart for me", speaker="Alice"))
+    w.mark_analyzed()
+    w.add(_event("Also post hello in the chat", speaker="Bob"))
+
+    t = w.transcript_for_detection()
+    # Old request appears only inside the labelled context section.
+    context_part, _, new_part = t.partition("[New speech")
+    assert "plot the Q3 chart" in context_part
+    assert "ALREADY handled" in context_part
+    assert "post hello in the chat" in new_part
+    assert "plot the Q3 chart" not in new_part
+
+
+def test_transcript_for_detection_empty_when_nothing_new():
+    w = ConversationWindow("s1")
+    w.add(_event("Please plot the Q3 chart for me", speaker="Alice"))
+    w.mark_analyzed()
+    assert w.transcript_for_detection() == ""
+
+
 def test_recent_speakers_order():
     w = ConversationWindow("s1")
     w.add(_event("hello there", speaker="Alice"))

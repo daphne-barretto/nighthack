@@ -35,6 +35,29 @@ except ImportError:
     _rtms = None  # type: ignore[assignment]
 
 
+def _normalize_rtms_ts(timestamp: Any) -> int:
+    """Normalize RTMS callback timestamps to Unix epoch milliseconds.
+
+    The Zoom RTMS SDK has been observed delivering microsecond values. Treating
+    those as milliseconds breaks quiet-time detection (elapsed stays negative),
+    so the pipeline hears speech but never extracts action items.
+    """
+    if timestamp is None or timestamp == "":
+        return now_ms()
+    try:
+        ts = int(timestamp)
+    except (TypeError, ValueError):
+        return now_ms()
+    # > ~year 57000 if interpreted as ms → almost certainly microseconds.
+    if ts > 10_000_000_000_000:
+        ts //= 1000
+    # Still absurdly far in the future relative to wall clock → fall back.
+    wall = now_ms()
+    if ts > wall + 60_000:
+        return wall
+    return ts
+
+
 # ---------------------------------------------------------------------------
 # Shared HMAC helper — imported by teamchat_ingest too
 # ---------------------------------------------------------------------------
@@ -211,9 +234,10 @@ class RtmsIngest:
                     speaker_id=str(user_id) if user_id is not None else None,
                     text=text,
                     space_id=space_id,
-                    ts=int(timestamp) if timestamp else now_ms(),
+                    ts=_normalize_rtms_ts(timestamp),
                 )
                 self._bus.publish_threadsafe(evt)
+                log.info("transcript [%s] %s: %s", space_id, user_name, text[:120])
             except Exception:
                 log.exception("error in on_transcript_data callback")
 
@@ -288,7 +312,13 @@ class RtmsIngest:
         with self._lock:
             self._clients[stream_id] = client
 
-        client.join(inner)
+        # The Zoom webhook payload does not include app credentials. The RTMS SDK
+        # falls back to ZM_RTMS_* env vars, but pydantic-settings loads .env into
+        # Settings only — so pass client/secret explicitly here.
+        join_payload = dict(inner)
+        join_payload["client"] = self._settings.zm_rtms_client
+        join_payload["secret"] = self._settings.zm_rtms_secret
+        client.join(join_payload)
 
         if self._on_meeting_state:
             self._on_meeting_state(space_id, True)

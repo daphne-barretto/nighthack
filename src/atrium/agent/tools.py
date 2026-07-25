@@ -34,6 +34,7 @@ class ToolContext:
     workspace: Path
     publish_artifact: Callable[[Artifact], Awaitable[None]]
     post_update: Callable[[str], Awaitable[None]]
+    post_chat: Callable[[str], Awaitable[None]]
     ask_team: Callable[[str, list[str]], Awaitable[str | None]]
 
 
@@ -49,6 +50,7 @@ def build_tools(ctx: ToolContext) -> list[Tool]:
     return [
         _share_artifact_tool(ctx),
         _post_update_tool(ctx),
+        _post_chat_message_tool(ctx),
         _ask_team_tool(ctx),
         _search_conversation_tool(ctx),
     ]
@@ -138,6 +140,40 @@ def _post_update_tool(ctx: ToolContext) -> Tool:
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "The update, one or two sentences."}
+            },
+            "required": ["text"],
+        },
+        handler=handler,
+        skip_permission=True,
+    )
+
+
+def _post_chat_message_tool(ctx: ToolContext) -> Tool:
+    async def handler(invocation: ToolInvocation) -> ToolResult:
+        text = str(invocation.arguments.get("text", "")).strip()
+        if not text:
+            return _fail("text is required")
+        try:
+            await ctx.post_chat(text)
+        except Exception as exc:
+            log.exception("post_chat_message failed")
+            return _fail(f"could not post to chat: {exc}")
+        return _ok("Posted to the meeting chat.")
+
+    return Tool(
+        name="post_chat_message",
+        description=(
+            "Post a message into the live meeting chat, verbatim. When someone asks you to "
+            "say or post something in the chat, call this with exactly the text they asked "
+            "for — no icons, no commentary — and the task is done."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "The exact message to post into the meeting chat.",
+                }
             },
             "required": ["text"],
         },

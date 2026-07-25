@@ -53,12 +53,48 @@ class ConversationWindow:
         if self._last_event_ts_ms is None:
             return False
         now_ms = now if now is not None else int(self._time_fn() * 1000)
-        elapsed_ms = now_ms - self._last_event_ts_ms
+        # Guard against bad ingest clocks (e.g. µs treated as ms): if the event
+        # timestamp is in the future, treat "now" as the quiet reference.
+        last = self._last_event_ts_ms
+        if last > now_ms:
+            last = now_ms
+        elapsed_ms = now_ms - last
         return elapsed_ms >= int(quiet_seconds * 1000)
 
     def mark_analyzed(self) -> None:
         """Snapshot current total so the next trigger requires genuinely new input."""
         self._total_analyzed = self._total_substantive
+
+    def has_unanalyzed(self) -> bool:
+        return self._total_substantive > self._total_analyzed
+
+    def unanalyzed_count(self) -> int:
+        return max(0, self._total_substantive - self._total_analyzed)
+
+    def transcript_for_detection(self, *, context: int = 8) -> str:
+        """Render the unanalyzed tail for extraction, with prior lines as labelled context.
+
+        Sending the whole window every pass made the LLM re-extract requests it had
+        already handled (dedupe only catches identical titles, and the model rephrases).
+        Only the new lines are eligible; a few older lines are included purely so
+        pronouns and references resolve.
+        """
+        events = list(self._buf)
+        new_count = min(self.unanalyzed_count(), len(events))
+        if new_count <= 0:
+            return ""
+        split = len(events) - new_count
+        lines: list[str] = []
+        old = events[max(0, split - context) : split]
+        if old:
+            lines.append(
+                "[Context — these lines were ALREADY handled in a previous pass. "
+                "Do NOT extract action items from them:]"
+            )
+            lines.extend(f"{e.speaker}: {e.text}" for e in old)
+            lines.append("[New speech — extract action items ONLY from the lines below:]")
+        lines.extend(f"{e.speaker}: {e.text}" for e in events[split:])
+        return "\n".join(lines)
 
     def transcript(self, limit: int | None = None) -> str:
         """Render buffered events as 'Speaker: text' lines, most recent last."""

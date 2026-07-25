@@ -18,12 +18,27 @@
       </div>
     </header>
 
+    <section id="verify-strip" class="verify-strip" aria-live="polite">
+      <div class="verify-row">
+        <span id="ws-pill" class="pill pill-bad">Server offline</span>
+        <span id="rtms-pill" class="pill pill-bad">RTMS off</span>
+        <span id="phase-pill" class="pill pill-idle">Idle</span>
+      </div>
+      <div id="heard-line" class="heard-line">Waiting for speech…</div>
+      <div id="work-line" class="work-line">No agent running</div>
+    </section>
+
     <!-- Shown when running outside the Zoom client -->
     <div id="connection-banner" class="banner banner-warning">
       🖥 Browser preview — Zoom client not detected. Panel rendering in preview mode.
     </div>
 
-    <main id="feed" class="feed" aria-live="polite" aria-label="Activity feed"></main>
+    <main id="feed" class="feed" aria-live="polite" aria-label="Activity feed">
+      <div id="feed-empty" class="feed-empty">
+        Start Atrium, then ask for something concrete (e.g. “plot 1, 2, 3”).
+        Heard lines and proposals will show up here.
+      </div>
+    </main>
   </div>
   <script src="app.js"></script>
 </body>

@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 
+from typing import Any
+
 log = logging.getLogger(__name__)
 
 
@@ -84,6 +86,7 @@ class Surface(ABC):
         summary: str,
         artifact_urls: list[str],
         thread_id: str | None = None,
+        post_to_chat: bool = True,
     ) -> None: ...
 
     @abstractmethod
@@ -181,6 +184,7 @@ class NullSurface(Surface):
         summary: str,
         artifact_urls: list[str],
         thread_id: str | None = None,
+        post_to_chat: bool = True,
     ) -> None:
         log.debug("NullSurface.post_result space=%s task=%s title=%r", space_id, task_id, title)
 
@@ -354,6 +358,7 @@ class CompositeSurface(Surface):
         summary: str,
         artifact_urls: list[str],
         thread_id: str | None = None,
+        post_to_chat: bool = True,
     ) -> None:
         for s in self._surfaces:
             try:
@@ -364,9 +369,40 @@ class CompositeSurface(Surface):
                     summary=summary,
                     artifact_urls=artifact_urls,
                     thread_id=thread_id,
+                    post_to_chat=post_to_chat,
                 )
             except Exception:
                 log.exception("CompositeSurface.post_result error in %r", type(s).__name__)
+
+    async def send_chat_message(self, space_id: str, message: str) -> None:
+        for s in self._surfaces:
+            sender = getattr(s, "send_chat_message", None)
+            if sender is None:
+                continue
+            try:
+                await sender(space_id, message)
+            except Exception:
+                log.exception("CompositeSurface.send_chat_message error in %r", type(s).__name__)
+
+    async def notify_pipeline(self, space_id: str, **kwargs: Any) -> None:
+        for s in self._surfaces:
+            notify = getattr(s, "notify_pipeline", None)
+            if notify is None:
+                continue
+            try:
+                await notify(space_id, **kwargs)
+            except Exception:
+                log.exception("CompositeSurface.notify_pipeline error in %r", type(s).__name__)
+
+    async def post_agent_progress(self, space_id: str, **kwargs: Any) -> None:
+        for s in self._surfaces:
+            progress = getattr(s, "post_agent_progress", None)
+            if progress is None:
+                continue
+            try:
+                await progress(space_id, **kwargs)
+            except Exception:
+                log.exception("CompositeSurface.post_agent_progress error in %r", type(s).__name__)
 
     async def create_thread(self, space_id: str, root_message_id: str) -> str | None:
         first: str | None = None

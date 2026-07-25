@@ -37,9 +37,14 @@ Return STRICT JSON, no prose, no markdown fences:
 Fields:
 - title: short imperative phrase, e.g. "Plot Q3 weekly results by cohort"
 - brief: a self-contained instruction for an agent that has NOT seen the conversation.
-  Restate every detail needed to do the job: what to produce, the data or numbers mentioned,
-  what "it"/"that" refers to, file names, URLs, formatting requests. If concrete figures were
-  spoken aloud, include them — they may be the only data the agent has.
+  Include every detail the requester actually stated: what to produce, the data or numbers
+  mentioned, what "it"/"that" refers to, file names, URLs, formatting requests. If concrete
+  figures were spoken aloud, include them — they may be the only data the agent has.
+  CRITICAL — keep the brief MINIMAL. Do NOT add anything the requester did not ask for:
+  no extra file formats, no duplicate outputs, no confirmation steps ("return the message
+  ID", "attach a screenshot"), no fallback plans ("first try X, if unavailable do Y"), no
+  resolutions/dimensions, no deadlines that were not stated. One deliverable per item.
+  A trivial request ("post X in chat", "what is Y?") gets a one-sentence brief.
 - requester: who asked for it ("unknown" if unclear)
 - confidence: 0.0-1.0. Use >0.8 when someone clearly asked for a specific deliverable.
 - evidence_quotes: 1-3 verbatim quotes supporting the item
@@ -61,6 +66,10 @@ Do NOT capture:
 Prefer emitting a well-specified item over staying silent, but never invent a request that
 nobody made.
 
+The transcript may begin with a section labelled as already-handled context. Those lines
+exist only so you can resolve pronouns and references — NEVER emit an action item whose
+request appears only in the context section. Extract solely from the new lines.
+
 ---
 EXAMPLE 1 - request assigned to a human, with figures stated aloud:
 Transcript:
@@ -73,9 +82,9 @@ Priya: Yeah, I can do that. I'll have it ready by Wednesday morning.
 Response:
 {"action_items": [{"title": "Plot Q3 weekly results by cohort",
 "brief": "Produce a line chart of Q3 weekly results (weeks 7-12) for three cohorts, one line
-per cohort, from the experiment CSV. Q3 figures mentioned: cohort A ~82 percent, cohort B ~61
-percent, cohort C ~74 percent. Label the axes and cohorts clearly and save it as a PNG. It is
-for a review meeting on Thursday.", "requester": "Dana", "confidence": 0.9,
+per cohort. Figures mentioned: cohort A ~82 percent, cohort B ~61 percent, cohort C ~74
+percent. Label the axes and cohorts and save as a PNG.", "requester": "Dana",
+"confidence": 0.9,
 "evidence_quotes": ["Priya, could you plot the Q3 weekly results for all three cohorts from
 the CSV? Just a line chart would be great."]}]}
 
@@ -106,6 +115,17 @@ flag fix, and how to verify it, so the issue is not missed in future.",
 "requester": "Dana", "confidence": 0.85,
 "evidence_quotes": ["Let's document the calibration fix in the lab runbook.",
 "Marcus, can you add a section once you've done the updates?"]}]}
+
+---
+EXAMPLE 4 - trivial request, minimal brief:
+Transcript:
+Sam: Can you post "standup moved to 10am" in the chat?
+
+Response:
+{"action_items": [{"title": "Post 'standup moved to 10am' in the chat",
+"brief": "Post exactly this message into the meeting chat: standup moved to 10am",
+"requester": "Sam", "confidence": 0.95,
+"evidence_quotes": ["Can you post \\"standup moved to 10am\\" in the chat?"]}]}
 """.strip()
 
 # ---------------------------------------------------------------------------
@@ -230,6 +250,8 @@ class ActionItemDetector:
         bus: object | None = None,
         settings: Settings | None = None,
         extract_fn: Callable[[str], Awaitable[str]] | None = None,
+        on_detected: Callable[[list[ActionItem]], Awaitable[None]] | None = None,
+        client: CopilotClient | None = None,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -237,13 +259,21 @@ class ActionItemDetector:
         self._extract_fn: Callable[[str], Awaitable[str]] = (
             extract_fn if extract_fn is not None else self._real_extract
         )
+        self._on_detected = on_detected
         self._windows: dict[str, ConversationWindow] = {}
         self._locks: dict[str, asyncio.Lock] = {}
-        # Lazily created only when the real Copilot path is used.
-        self._client: CopilotClient | None = None
+        self._quiet_tasks: dict[str, asyncio.Task] = {}
+        # Injected pre-warmed client, or lazily created on first real extraction.
+        self._client: CopilotClient | None = client
+        self._owns_client = client is None
 
     async def offer(self, event: ConversationEvent) -> list[ActionItem]:
-        """Feed one event; returns any new ActionItems detected (may be empty)."""
+        """Feed one event; returns any new ActionItems detected (may be empty).
+
+        Quiet-time detection is armed as a timer: speech alone never waits long
+        enough inside this call (adding the event resets the quiet clock), so a
+        deferred flush runs after ``quiet_seconds`` of silence.
+        """
         space_id = event.space_id
 
         window = self._windows.setdefault(
@@ -251,24 +281,68 @@ class ActionItemDetector:
             ConversationWindow(space_id, max_size=self._settings.window_size),
         )
         window.add(event)
+        self._arm_quiet_timer(space_id)
 
+        # Immediate path: long monologue hit the event cap.
+        if window.should_detect(
+            quiet_seconds=self._settings.quiet_seconds,
+            max_events=self._settings.max_events_before_detect,
+        ):
+            return await self._extract_locked(space_id)
+        return []
+
+    def _arm_quiet_timer(self, space_id: str) -> None:
+        prev = self._quiet_tasks.pop(space_id, None)
+        if prev is not None:
+            prev.cancel()
+
+        delay = max(0.1, float(self._settings.quiet_seconds))
+
+        async def _fire() -> None:
+            try:
+                await asyncio.sleep(delay)
+                items = await self.flush(space_id)
+                if items and self._on_detected is not None:
+                    await self._on_detected(items)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                log.exception("quiet-timer detection failed for space %s", space_id)
+
+        self._quiet_tasks[space_id] = asyncio.create_task(
+            _fire(), name=f"detect-quiet-{space_id}"
+        )
+
+    async def flush(self, space_id: str) -> list[ActionItem]:
+        """Run extraction if the window is currently quiet / ready."""
+        window = self._windows.get(space_id)
+        if window is None:
+            return []
         if not window.should_detect(
             quiet_seconds=self._settings.quiet_seconds,
             max_events=self._settings.max_events_before_detect,
         ):
             return []
+        return await self._extract_locked(space_id)
+
+    async def _extract_locked(self, space_id: str) -> list[ActionItem]:
+        window = self._windows.get(space_id)
+        if window is None:
+            return []
 
         lock = self._locks.setdefault(space_id, asyncio.Lock())
-
-        # Skip if another extraction is already running for this space.
         if lock.locked():
             return []
 
         async with lock:
-            # Mark before extraction so events arriving during the async call
-            # accumulate for the next cycle rather than being lost.
-            transcript = window.transcript()
+            if not window.has_unanalyzed():
+                return []
+
+            transcript = window.transcript_for_detection()
             window.mark_analyzed()
+            if not transcript:
+                return []
+            log.info("detecting action items for %s (%d chars)", space_id, len(transcript))
 
             try:
                 raw = await self._extract_fn(transcript)
@@ -277,11 +351,8 @@ class ActionItemDetector:
                 return []
 
             items = parse_action_items(raw, space_id)
-
-            # 1. Confidence filter
             items = [i for i in items if i.confidence >= self._settings.min_confidence]
 
-            # 2. Dedupe against recent items already in store (2-hour window)
             since_ms = now_ms() - _TWO_HOURS_MS
             try:
                 recent_keys = await self._store.recent_dedupe_keys(space_id, since_ms=since_ms)
@@ -290,7 +361,6 @@ class ActionItemDetector:
                 recent_keys = set()
             items = [i for i in items if i.dedupe_key() not in recent_keys]
 
-            # 3. Dedupe within this batch
             seen: set[str] = set()
             deduped: list[ActionItem] = []
             for item in items:
@@ -300,7 +370,6 @@ class ActionItemDetector:
                     deduped.append(item)
             items = deduped
 
-            # Persist and publish
             for item in items:
                 try:
                     await self._store.add_action_item(item)
@@ -308,17 +377,25 @@ class ActionItemDetector:
                     log.exception("could not persist action item %s", item.id)
                 if self._bus is not None:
                     self._bus.publish_nowait(item)
+                log.info(
+                    "detected action item %r (confidence=%.2f)",
+                    item.title,
+                    item.confidence,
+                )
 
             return items
 
     async def close(self) -> None:
-        """Tear down the Copilot client if one was created."""
-        if self._client is not None:
+        """Tear down timers and the Copilot client if one was created."""
+        for task in list(self._quiet_tasks.values()):
+            task.cancel()
+        self._quiet_tasks.clear()
+        if self._client is not None and self._owns_client:
             try:
                 await self._client.stop()
             except Exception:
                 log.exception("error stopping CopilotClient")
-            self._client = None
+        self._client = None
 
     # ------------------------------------------------------------------
     # Real (Copilot-backed) extraction — only used when extract_fn is None

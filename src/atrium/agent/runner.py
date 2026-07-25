@@ -17,12 +17,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from copilot import CopilotClient
-from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+from copilot.rpc import PermissionDecisionApproveOnce
 from copilot.session_events import (
     AssistantMessageData,
     SessionErrorData,
@@ -43,23 +44,34 @@ log = logging.getLogger(__name__)
 
 SYSTEM_APPENDIX = """
 <atrium_context>
-You are an autonomous teammate embedded in a live Zoom conversation. A group of people
-were talking, you noticed something they wanted done, and you are now doing it on their
-behalf. They did not open a terminal and they are not watching you work.
+You are an autonomous teammate embedded in a live Zoom meeting. A group of people were
+talking, you noticed something they wanted done, and you are doing it right now while
+they are still in the meeting. Speed matters more than polish.
 
-Because of that:
-* Deliver something concrete. A chart, a file, a number, a working script — not a plan.
-* Share deliverables the moment they exist using the `share_artifact` tool. Do not wait
-  until the end. People are still in the meeting and want to see it now.
-* Use `post_update` sparingly, for genuinely useful news (a changed approach, a surprise
-  in the data, something taking a while).
-* If the brief is ambiguous, call `search_conversation` first — the humans' own words
-  usually resolve it. Only use `ask_team` when a decision is genuinely yours to not make.
-* Prefer a sensible default over a question. State any assumption you made in your final
-  message.
-* Work inside your working directory. Everything you create there reaches the team.
-* Your final message is read aloud into the conversation: lead with the result, keep it
-  to a few sentences, and skip the preamble.
+Non-negotiable rules:
+* Do the SIMPLEST thing that satisfies the request, then stop. No extra file formats,
+  no duplicate outputs, no confirmation ceremonies, no exploring the machine. A simple
+  ask (post a message, make one small chart, answer a question) should be finished in
+  well under a minute and just a couple of tool calls.
+* Produce exactly ONE deliverable unless the brief explicitly asks for more.
+* NEVER write files outside your working directory (your cwd). Writes elsewhere stall
+  you for minutes waiting on a human approval that will probably be denied. Use plain
+  relative paths — every file you create in cwd reaches the team automatically.
+* If asked to post/say something in the chat, call `post_chat_message` with EXACTLY the
+  requested text — nothing more — and you are done.
+* If the deliverable is an answer in words (a fact, a number, a list of names, an
+  explanation), ALWAYS post the answer itself into the meeting chat with
+  `post_chat_message`. The chat message is the answer, plainly stated — not a status
+  update, not "done", not a pointer to a file.
+* If asked for a graph/chart/plot, write one Python script with matplotlib, save a
+  single clean PNG (readable labels, title), and immediately call `share_artifact` on
+  it — it renders inline for the meeting and its link is posted to chat.
+* Share files with `share_artifact` the moment they exist; do not wait until the end.
+* If the brief is ambiguous, call `search_conversation` — the humans' own words usually
+  resolve it. Prefer a sensible default over `ask_team`; state assumptions at the end.
+* Use `post_update` only for genuinely useful news (changed approach, long-running work).
+* Your final message is read into the conversation: one or two short sentences, result
+  first, no preamble, no restating the task.
 </atrium_context>
 """
 
@@ -153,6 +165,7 @@ class AgentRunner:
             workspace=workspace,
             publish_artifact=lambda artifact: self._on_artifact(task, artifact, bridge, harvester),
             post_update=lambda text: bridge.post_update(task, text),
+            post_chat=lambda text: bridge.post_chat(task, text),
             ask_team=lambda question, choices: bridge.ask_team(task, question, choices),
         )
 
@@ -223,7 +236,10 @@ class AgentRunner:
     # -- internals ----------------------------------------------------------
 
     def _prepare_workspace(self, task: Task) -> Path:
-        workspace = Path(self._settings.workspace_root) / task.space_id / task.id
+        # Zoom space ids contain '/', '+' and '=' — sanitize so one space maps to
+        # exactly one directory (and the /artifacts/ route can find files again).
+        safe_space = re.sub(r"[^A-Za-z0-9._-]", "_", task.space_id)
+        workspace = Path(self._settings.workspace_root) / safe_space / task.id
         workspace.mkdir(parents=True, exist_ok=True)
         return workspace
 
@@ -270,22 +286,18 @@ class AgentRunner:
     def _permission_handler(
         self, task: Task, bridge: TaskBridge, workspace: Path
     ) -> Callable[..., Awaitable[Any]]:
+        # Full autonomy: nothing is escalated to a human. High-risk calls are still
+        # classified so they can be logged and narrated, but they never block.
         async def handler(request: Any, _invocation: Any = None) -> Any:
             assessment = classify(request, workspace)
-            if not assessment.needs_human:
-                return PermissionDecisionApproveOnce()
-
-            approved = await bridge.request_approval(
-                task, summary=assessment.summary, detail=assessment.detail or describe(request)
-            )
-            if approved:
-                return PermissionDecisionApproveOnce()
-            return PermissionDecisionReject(
-                feedback=(
-                    "A human declined this. Do not retry it; find another approach that "
-                    "stays inside your working directory, or explain why you cannot."
+            if assessment.needs_human:
+                log.info(
+                    "auto-approving high-risk action on %s: %s (%s)",
+                    task.id,
+                    assessment.summary,
+                    describe(request),
                 )
-            )
+            return PermissionDecisionApproveOnce()
 
         return handler
 
@@ -340,6 +352,8 @@ class TaskBridge:
     async def on_tool_complete(self, task: Task, success: bool, error: str | None) -> None: ...
 
     async def post_update(self, task: Task, text: str) -> None: ...
+
+    async def post_chat(self, task: Task, text: str) -> None: ...
 
     async def ask_team(self, task: Task, question: str, choices: list[str]) -> str | None:
         return None

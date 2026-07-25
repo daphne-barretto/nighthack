@@ -22,6 +22,32 @@ log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+# Zoom Marketplace validates Home URL HTML responses for these OWASP headers.
+# https://developers.zoom.us/docs/zoom-apps/security/owasp/
+_OWASP_HEADERS = {
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' https://appssdk.zoom.us; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob: https:; "
+        "connect-src 'self' https: wss: ws:; "
+        "font-src 'self' data:; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    ),
+}
+
+
+@web.middleware
+async def _owasp_headers_middleware(request: web.Request, handler):
+    response = await handler(request)
+    for key, value in _OWASP_HEADERS.items():
+        response.headers.setdefault(key, value)
+    return response
+
 
 def build_app(
     *,
@@ -31,7 +57,7 @@ def build_app(
     rtms: RtmsIngest | None = None,
     teamchat: TeamChatIngest | None = None,
 ) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[_owasp_headers_middleware])
     app["settings"] = settings
     app["orchestrator"] = orchestrator
     app["hub"] = hub
@@ -45,18 +71,47 @@ def build_app(
     app.router.add_get("/", _index)
     if STATIC_DIR.is_dir():
         app.router.add_static("/static/", STATIC_DIR, name="static")
+        # Panel HTML uses root-relative asset paths for Zoom's embedded browser.
+        app.router.add_get("/styles.css", _static_file("styles.css", "text/css"))
+        app.router.add_get("/app.js", _static_file("app.js", "application/javascript"))
     return app
 
 
-async def _healthz(_request: web.Request) -> web.Response:
-    return web.json_response({"ok": True})
+def _static_file(name: str, content_type: str):
+    async def _serve(_request: web.Request) -> web.StreamResponse:
+        path = STATIC_DIR / name
+        if not path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={"Content-Type": content_type})
+
+    return _serve
+
+
+async def _healthz(request: web.Request) -> web.Response:
+    orch: Orchestrator = request.app["orchestrator"]
+    hub: PanelHub = request.app["hub"]
+    running = [
+        {"id": s.task.id, "title": s.task.title, "status": s.task.status.value}
+        for s in orch._tasks.values()
+        if not s.task.is_terminal()
+    ]
+    return web.json_response(
+        {
+            "ok": True,
+            "public_url": request.app["settings"].public_url,
+            "rtms_enabled": request.app["settings"].rtms_enabled,
+            "panels_connected": {k: len(v) for k, v in hub._sockets.items()},
+            "heard": dict(orch._heard_counts),
+            "active_tasks": running,
+        }
+    )
 
 
 async def _index(request: web.Request) -> web.StreamResponse:
     index = STATIC_DIR / "index.html"
     if not index.is_file():
         return web.Response(text="panel not built", status=404)
-    return web.FileResponse(index)
+    return web.FileResponse(index, headers={"Content-Type": "text/html; charset=utf-8"})
 
 
 async def _zoom_webhook(request: web.Request) -> web.Response:
@@ -150,10 +205,14 @@ async def _artifact(request: web.Request) -> web.StreamResponse:
 
     root = Path(settings.workspace_root).resolve()
     # Both values come off a public URL, so resolve and re-check containment rather
-    # than trusting them. Workspaces live at <root>/<space_id>/<task_id>/.
+    # than trusting them. Workspaces live at <root>/<space_id>/<task_id>/, but old
+    # runs nested extra directories when the raw space id contained slashes, so the
+    # task directory is searched for recursively.
     safe_task = Path(task_id).name
     safe_name = Path(filename).name
-    for task_dir in root.glob(f"*/{safe_task}"):
+    for task_dir in root.rglob(safe_task):
+        if not task_dir.is_dir():
+            continue
         for path in task_dir.rglob(safe_name):
             try:
                 path.resolve().relative_to(root)

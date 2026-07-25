@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import contextlib
 import logging
 import time
@@ -67,6 +68,9 @@ class _TaskState:
     task: Task
     messages: list[str] = field(default_factory=list)
     veto: asyncio.Event = field(default_factory=asyncio.Event)
+    # True once the agent posted directly into the meeting chat; the final result
+    # card then skips its own chat echo so the chat isn't spammed twice.
+    chat_posted: bool = False
 
 
 class Orchestrator:
@@ -86,16 +90,32 @@ class Orchestrator:
         self._settings = settings or get_settings()
         self._runner = runner or AgentRunner(store, self._settings)
         self._detector = detector or ActionItemDetector(store, settings=self._settings)
+        self._detector._on_detected = self._on_detected_items
         self._tasks: dict[str, _TaskState] = {}
         self._pending: dict[str, _Pending] = {}
         self._workers: set[asyncio.Task] = set()
         self._frames: dict[str, list[bytes]] = {}
+        self._heard_counts: dict[str, int] = {}
+        # Texts Atrium itself posted into the conversation recently. Zoom feeds the
+        # bot's own chat messages back through RTMS; without this they'd be treated
+        # as fresh human requests and re-trigger the same work forever.
+        self._agent_posts: dict[str, collections.deque[str]] = {}
 
     # -- lifecycle ----------------------------------------------------------
 
     async def start(self) -> None:
         self._spawn(self._consume_events(), name="orchestrator-consume")
         log.info("orchestrator started")
+
+    async def _on_detected_items(self, items: list[ActionItem]) -> None:
+        """Quiet-timer path: detection finished after a pause in speech."""
+        for item in items:
+            await self._notify_pipeline(
+                item.space_id,
+                phase="proposing",
+                detail=item.title,
+            )
+            self._spawn(self._propose(item), name=f"propose-{item.id}")
 
     async def stop(self) -> None:
         for worker in list(self._workers):
@@ -128,6 +148,21 @@ class Orchestrator:
         elif isinstance(event, ConversationEvent):
             await self._handle_conversation_event(event)
 
+    def note_agent_post(self, space_id: str, text: str) -> None:
+        """Remember something Atrium posted so its echo is not re-ingested as a request."""
+        normalized = " ".join(text.split()).lower()
+        if not normalized:
+            return
+        posts = self._agent_posts.setdefault(space_id, collections.deque(maxlen=30))
+        posts.append(normalized)
+
+    def _is_agent_echo(self, event: ConversationEvent) -> bool:
+        posts = self._agent_posts.get(event.space_id)
+        if not posts:
+            return False
+        text = " ".join(event.text.split()).lower()
+        return any(text == p or (len(p) > 8 and p in text) for p in posts)
+
     async def _handle_conversation_event(self, event: ConversationEvent) -> None:
         await self._store.upsert_space(Space(id=event.space_id, label=event.space_id))
         await self._store.add_event(event)
@@ -135,13 +170,67 @@ class Orchestrator:
         if event.kind is EventKind.SYSTEM:
             return
 
+        # Atrium's own chat posts come back around through Zoom. Never treat them
+        # as new human speech — no feed mirror, no detection.
+        if self._is_agent_echo(event):
+            return
+
+        if event.is_substantive():
+            self._heard_counts[event.space_id] = self._heard_counts.get(event.space_id, 0) + 1
+            await self._notify_pipeline(
+                event.space_id,
+                phase="listening",
+                speaker=event.speaker,
+                text=event.text,
+            )
+            # Also mirror into the feed so it's obvious in Zoom without hunting
+            # the status strip.
+            with contextlib.suppress(Exception):
+                await self._surface.post_text(
+                    event.space_id,
+                    f"👂 {event.speaker}: {event.text}",
+                )
+
         # A human replying while an agent is blocked is answering that agent, not
         # starting a new topic. Route it before it ever reaches detection.
         if (pending := self._reply_target(event)) and self._deliver_reply(pending, event):
             return
 
-        for item in await self._detector.offer(event):
+        await self._notify_pipeline(event.space_id, phase="detecting", detail="Scanning for work…")
+        items = await self._detector.offer(event)
+        if not items:
+            await self._notify_pipeline(event.space_id, phase="listening", detail="Listening")
+            return
+        for item in items:
             self._spawn(self._propose(item), name=f"propose-{item.id}")
+
+    async def _notify_pipeline(
+        self,
+        space_id: str,
+        *,
+        phase: str,
+        speaker: str = "",
+        text: str = "",
+        detail: str = "",
+    ) -> None:
+        notify = getattr(self._surface, "notify_pipeline", None)
+        if notify is None:
+            return
+        running = sum(
+            1
+            for s in self._tasks.values()
+            if s.task.space_id == space_id and s.task.status is TaskStatus.RUNNING
+        )
+        with contextlib.suppress(Exception):
+            await notify(
+                space_id,
+                phase=phase,
+                heard_count=self._heard_counts.get(space_id, 0),
+                speaker=speaker,
+                text=text,
+                detail=detail,
+                running=running,
+            )
 
     def _reply_target(self, event: ConversationEvent) -> _Pending | None:
         """Humans don't quote message ids, they just talk.
@@ -196,6 +285,11 @@ class Orchestrator:
             evidence=item.evidence_quotes,
             seconds=seconds,
         )
+        await self._notify_pipeline(
+            item.space_id,
+            phase="proposing",
+            detail=item.title,
+        )
         if message_id:
             task.thread_id = await self._surface.create_thread(item.space_id, message_id)
 
@@ -210,6 +304,11 @@ class Orchestrator:
             return
 
         # Use the possibly-edited brief.
+        await self._notify_pipeline(
+            state.task.space_id,
+            phase="running",
+            detail=state.task.title,
+        )
         self._runner.spawn(state.task, _Bridge(self, state))
 
     async def _run_countdown(self, state: _TaskState, message_id: str | None, seconds: int) -> None:
@@ -339,6 +438,10 @@ class _Bridge(TaskBridge):
             TaskStatus.FAILED: "⚠️",
             TaskStatus.STOPPED: "🛑",
         }.get(task.status, "•")
+        # The result echo lands in the meeting chat; remember it so Zoom feeding it
+        # back does not re-trigger detection.
+        self._orch.note_agent_post(task.space_id, task.summary or task.title)
+        self._orch.note_agent_post(task.space_id, task.title)
         await self._surface.post_result(
             task.space_id,
             task_id=task.id,
@@ -346,6 +449,12 @@ class _Bridge(TaskBridge):
             summary=task.summary or "",
             artifact_urls=urls,
             thread_id=self._thread(),
+            post_to_chat=not self._state.chat_posted,
+        )
+        await self._orch._notify_pipeline(
+            task.space_id,
+            phase="listening",
+            detail=f"Finished: {task.title}",
         )
 
     async def on_tool_start(self, task: Task, tool_name: str, detail: str) -> None:
@@ -364,6 +473,15 @@ class _Bridge(TaskBridge):
 
     async def post_update(self, task: Task, text: str) -> None:
         await self._surface.post_text(task.space_id, text, self._thread())
+
+    async def post_chat(self, task: Task, text: str) -> None:
+        self._orch.note_agent_post(task.space_id, text)
+        sender = getattr(self._surface, "send_chat_message", None)
+        if sender is not None:
+            await sender(task.space_id, text)
+        else:
+            await self._surface.post_text(task.space_id, text, self._thread())
+        self._state.chat_posted = True
 
     async def ask_team(self, task: Task, question: str, choices: list[str]) -> str | None:
         request_id = f"q-{task.id}-{now_ms()}"
