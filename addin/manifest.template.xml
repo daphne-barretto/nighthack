@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OfficeApp
+  xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
+  xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides"
+  xsi:type="TaskPaneApp">
+
+  <Id>7c3b1f26-9d4a-4f52-9f7a-5b6c2e8a41d3</Id>
+  <Version>0.1.0.0</Version>
+  <ProviderName>Nighthack</ProviderName>
+  <DefaultLocale>en-US</DefaultLocale>
+  <DisplayName DefaultValue="Nighthack" />
+  <Description DefaultValue="Multiple humans, one shared agent session, one live PowerPoint deck." />
+  <IconUrl DefaultValue="{{BASE_URL}}/icon-32.png" />
+  <HighResolutionIconUrl DefaultValue="{{BASE_URL}}/icon-80.png" />
+  <SupportUrl DefaultValue="https://github.com/daphne-barretto/nighthack" />
+
+  <AppDomains>
+    <AppDomain>{{BASE_URL}}</AppDomain>
+  </AppDomains>
+
+  <Hosts>
+    <Host Name="Presentation" />
+  </Hosts>
+
+  <DefaultSettings>
+    <SourceLocation DefaultValue="{{BASE_URL}}/taskpane.html" />
+  </DefaultSettings>
+
+  <Permissions>ReadWriteDocument</Permissions>
+
+  <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
+    <Hosts>
+      <Host xsi:type="Presentation">
+        <DesktopFormFactor>
+          <GetStarted>
+            <Title resid="GetStarted.Title" />
+            <Description resid="GetStarted.Description" />
+            <LearnMoreUrl resid="GetStarted.LearnMoreUrl" />
+          </GetStarted>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="Nighthack.Group">
+                <Label resid="Nighthack.GroupLabel" />
+                <Icon>
+                  <bt:Image size="16" resid="Icon.16x16" />
+                  <bt:Image size="32" resid="Icon.32x32" />
+                  <bt:Image size="80" resid="Icon.80x80" />
+                </Icon>
+                <Control xsi:type="Button" id="Nighthack.TaskpaneButton">
+                  <Label resid="Nighthack.ButtonLabel" />
+                  <Supertip>
+                    <Title resid="Nighthack.ButtonLabel" />
+                    <Description resid="Nighthack.ButtonTooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16x16" />
+                    <bt:Image size="32" resid="Icon.32x32" />
+                    <bt:Image size="80" resid="Icon.80x80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>Nighthack.Taskpane</TaskpaneId>
+                    <SourceLocation resid="Nighthack.Url" />
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+    </Hosts>
+
+    <Resources>
+      <bt:Images>
+        <bt:Image id="Icon.16x16" DefaultValue="{{BASE_URL}}/icon-16.png" />
+        <bt:Image id="Icon.32x32" DefaultValue="{{BASE_URL}}/icon-32.png" />
+        <bt:Image id="Icon.80x80" DefaultValue="{{BASE_URL}}/icon-80.png" />
+      </bt:Images>
+      <bt:Urls>
+        <bt:Url id="Nighthack.Url" DefaultValue="{{BASE_URL}}/taskpane.html" />
+        <bt:Url id="GetStarted.LearnMoreUrl" DefaultValue="https://github.com/daphne-barretto/nighthack" />
+      </bt:Urls>
+      <bt:ShortStrings>
+        <bt:String id="Nighthack.GroupLabel" DefaultValue="Nighthack" />
+        <bt:String id="Nighthack.ButtonLabel" DefaultValue="Shared agent" />
+        <bt:String id="GetStarted.Title" DefaultValue="Nighthack is ready." />
+      </bt:ShortStrings>
+      <bt:LongStrings>
+        <bt:String id="Nighthack.ButtonTooltip" DefaultValue="Open the shared agent chat for this deck." />
+        <bt:String id="GetStarted.Description" DefaultValue="Open the Shared agent pane to start co-authoring." />
+      </bt:LongStrings>
+    </Resources>
+  </VersionOverrides>
+</OfficeApp>
