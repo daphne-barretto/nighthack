@@ -1,0 +1,31 @@
+{"speaker": "Dana", "text": "Ok so let's get started. Priya, can you pull up the experiment data?", "offset_ms": 0, "kind": "utterance"}
+{"speaker": "Priya", "text": "Yeah, one sec.", "offset_ms": 3200, "kind": "utterance"}
+{"speaker": "Marcus", "text": "I was looking at the preliminary numbers this morning — the variance in cohort B is way higher than I expected.", "offset_ms": 8500, "kind": "utterance"}
+{"speaker": "Dana", "text": "Right, I noticed that too.", "offset_ms": 14000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Ok I've got the CSV open. So we have three cohorts across twelve weeks.", "offset_ms": 18200, "kind": "utterance"}
+{"speaker": "Marcus", "text": "Can you walk us through the Q3 results specifically? That's the period we care about.", "offset_ms": 24000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Sure. So in Q3 — weeks seven through twelve — cohort A is at 82 percent, B is at 61, and C is hovering around 74.", "offset_ms": 31000, "kind": "utterance"}
+{"speaker": "Dana", "text": "That gap between A and B is really striking.", "offset_ms": 42000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "Yeah.", "offset_ms": 45500, "kind": "utterance"}
+{"speaker": "Priya", "text": "It could be the dosing difference, or honestly it might just be participant dropout in cohort B messing with the averages.", "offset_ms": 48000, "kind": "utterance"}
+{"speaker": "Dana", "text": "We should visualize this properly before the Thursday review. Priya, could you plot the Q3 weekly results for all three cohorts from the CSV? Just a line chart would be great.", "offset_ms": 58000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Yeah, I can do that. I'll have it ready by Wednesday morning.", "offset_ms": 68000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "That would be really helpful.", "offset_ms": 73000, "kind": "utterance"}
+{"speaker": "Dana", "text": "Cool. Marcus, what about the sensor calibration issue you mentioned last week?", "offset_ms": 78000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "So we traced it back to the firmware update on the lab units. There's a known issue in the release notes that nobody caught.", "offset_ms": 85000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Ugh, really?", "offset_ms": 96000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "Yeah. The fix is straightforward — just a config flag — but every unit needs to be touched manually.", "offset_ms": 99000, "kind": "utterance"}
+{"speaker": "Dana", "text": "How many units are we talking?", "offset_ms": 108000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "Fourteen. I can take care of that this week, not a big deal.", "offset_ms": 112000, "kind": "utterance"}
+{"speaker": "Dana", "text": "Ok good. Let's also make sure we document the calibration fix in the lab runbook so this doesn't bite us again. Marcus, can you add a section to the runbook once you've done the updates?", "offset_ms": 120000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "Sure, I'll write that up.", "offset_ms": 131000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Makes sense. Should we also flag it to the broader team in Slack?", "offset_ms": 136000, "kind": "utterance"}
+{"speaker": "Dana", "text": "Probably a good idea, yeah. Just a quick note.", "offset_ms": 142000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "I'll do that when I send the runbook update.", "offset_ms": 147000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Ok. Are we still on track for the Thursday presentation overall?", "offset_ms": 153000, "kind": "utterance"}
+{"speaker": "Dana", "text": "I think so. If we have the chart from Priya and the calibration sorted, we should be in good shape.", "offset_ms": 159000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "Agreed. The narrative is solid, we just need the visuals.", "offset_ms": 167000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Yeah, I'll have the plot done early Wednesday.", "offset_ms": 173000, "kind": "utterance"}
+{"speaker": "Dana", "text": "Perfect. Alright, let's wrap up. Thanks both.", "offset_ms": 179000, "kind": "utterance"}
+{"speaker": "Marcus", "text": "Thanks.", "offset_ms": 183000, "kind": "utterance"}
+{"speaker": "Priya", "text": "Yep, talk soon.", "offset_ms": 185000, "kind": "utterance"}

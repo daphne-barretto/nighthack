@@ -24,3 +24,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# Atrium runtime state
+*.db
+workspaces/
