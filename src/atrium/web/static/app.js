@@ -36,6 +36,8 @@ function safeUrl(url) {
 }
 
 function appendToFeed(el) {
+  const empty = document.getElementById('feed-empty');
+  if (empty) empty.remove();
   document.getElementById('feed').appendChild(el);
   el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -43,6 +45,50 @@ function appendToFeed(el) {
 function send(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
+  }
+}
+
+function setPill(id, text, kind) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = `pill pill-${kind}`;
+}
+
+function renderPipeline(msg) {
+  const phase = msg.phase || 'idle';
+  const labels = {
+    idle: ['Idle', 'idle'],
+    listening: ['Listening', 'ok'],
+    detecting: ['Detecting…', 'warn'],
+    proposing: ['Proposed', 'work'],
+    running: ['Agent running', 'work'],
+  };
+  const [label, kind] = labels[phase] || ['Idle', 'idle'];
+  const running = Number(msg.running || 0);
+  const phaseText = running > 0 && phase !== 'running'
+    ? `${label} · ${running} active`
+    : (phase === 'running' && msg.detail ? `Running: ${msg.detail}` : label);
+  setPill('phase-pill', phaseText, kind);
+
+  if (msg.text) {
+    const heard = document.getElementById('heard-line');
+    const count = msg.heardCount != null ? ` (#${msg.heardCount})` : '';
+    heard.innerHTML = `<strong>Heard${escapeHtml(count)}:</strong> ${escapeHtml(msg.speaker || '?')} — ${escapeHtml(msg.text)}`;
+  }
+  if (msg.detail || phase === 'listening' || phase === 'idle' || phase === 'detecting' || phase === 'proposing' || phase === 'running') {
+    const work = document.getElementById('work-line');
+    if (phase === 'running') {
+      work.innerHTML = `<strong>Working:</strong> ${escapeHtml(msg.detail || 'agent')}`;
+    } else if (phase === 'proposing') {
+      work.innerHTML = `<strong>Proposed:</strong> ${escapeHtml(msg.detail || 'action')}`;
+    } else if (phase === 'detecting') {
+      work.innerHTML = `<strong>Status:</strong> ${escapeHtml(msg.detail || 'Scanning…')}`;
+    } else if (msg.detail) {
+      work.innerHTML = `<strong>Status:</strong> ${escapeHtml(msg.detail)}`;
+    } else if (running === 0) {
+      work.textContent = 'No agent running';
+    }
   }
 }
 
@@ -100,6 +146,7 @@ function updateRtmsStatus(status) {
   btn.textContent = active ? 'Stop Atrium' : 'Start Atrium';
   btn.disabled = !zoomAvailable;
   btn.onclick = active ? stopAtrium : startAtrium;
+  setPill('rtms-pill', active ? 'RTMS on' : 'RTMS off', active ? 'ok' : 'bad');
 }
 
 async function startAtrium() {
@@ -120,6 +167,7 @@ function connectWs() {
 
   ws.addEventListener('open', () => {
     wsReconnectDelay = 1000;
+    setPill('ws-pill', 'Server connected', 'ok');
     send({ type: 'hello', meetingUuid, userName: 'panel' });
   });
 
@@ -130,10 +178,15 @@ function connectWs() {
   });
 
   ws.addEventListener('close', () => {
+    setPill('ws-pill', 'Server offline', 'bad');
     setTimeout(() => {
       wsReconnectDelay = Math.min(wsReconnectDelay * 2, 30000);
       connectWs();
     }, wsReconnectDelay);
+  });
+
+  ws.addEventListener('error', () => {
+    setPill('ws-pill', 'Server offline', 'bad');
   });
 }
 
@@ -149,6 +202,8 @@ function handleMessage(msg) {
     approval: renderApproval,
     artifact: renderArtifact,
     result: renderResult,
+    pipeline: renderPipeline,
+    chat: renderChat,
   };
   const fn = handlers[msg.type];
   if (fn) fn(msg);
@@ -296,6 +351,20 @@ function renderLog(msg) {
   el.className = 'log-line';
   el.textContent = msg.text;
   appendToFeed(el);
+}
+
+// ── Direct chat post (agent's post_chat_message tool) ─────────────────────────
+
+function renderChat(msg) {
+  const el = document.createElement('div');
+  el.className = 'log-line';
+  const text = document.createElement('span');
+  text.textContent = `💬 ${msg.message} `;
+  const status = document.createElement('span');
+  status.className = 'chat-status';
+  el.append(text, status);
+  appendToFeed(el);
+  postToMeetingChat(null, msg.message, status);
 }
 
 // ── Question card ─────────────────────────────────────────────────────────────

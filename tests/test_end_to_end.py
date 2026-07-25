@@ -94,7 +94,7 @@ class RecordingSurface(Surface):
         )
 
     async def post_result(self, space_id, *, task_id, title, summary, artifact_urls,
-                          thread_id=None):
+                          thread_id=None, post_to_chat=True):
         self.results.append({"title": title, "summary": summary, "urls": artifact_urls})
 
     async def create_thread(self, space_id, root_message_id):
@@ -237,6 +237,28 @@ async def test_meeting_to_chart_end_to_end(settings: Settings, tmp_path: Path):
         "share_artifact", "post_update", "ask_team", "search_conversation"
     }
     assert Path(session._workspace).is_dir()
+
+
+def test_agent_echo_guard_matches_own_posts():
+    """Chat messages Atrium posted must not be re-ingested as new human requests."""
+    from atrium.models import ConversationEvent, EventKind, Source
+
+    orch = Orchestrator.__new__(Orchestrator)
+    orch._agent_posts = {}
+
+    orch.note_agent_post("space-1", "one, two, three")
+    orch.note_agent_post("space-1", 'Posted: "one, two, three"')
+
+    def event(text: str, space: str = "space-1") -> ConversationEvent:
+        return ConversationEvent(
+            space_id=space, source=Source.MEETING_CHAT, kind=EventKind.MESSAGE,
+            speaker="Atrium", text=text,
+        )
+
+    assert orch._is_agent_echo(event("one, two, three"))
+    assert orch._is_agent_echo(event("ONE,  two, three"))  # normalized match
+    assert not orch._is_agent_echo(event("can you plot a chart of one two three"))
+    assert not orch._is_agent_echo(event("one, two, three", space="other-space"))
 
 
 async def test_veto_cancels_before_the_agent_starts(settings: Settings):

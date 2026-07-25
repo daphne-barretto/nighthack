@@ -21,8 +21,14 @@ from pathlib import Path
 
 from aiohttp import web
 from copilot import CopilotClient
+from dotenv import load_dotenv
 
+# Export .env into os.environ so Copilot / RTMS SDKs can read COPILOT_* and ZM_RTMS_*.
+load_dotenv()
+
+from .agent.runner import AgentRunner
 from .bus import EventBus
+from .detect.detector import ActionItemDetector
 from .ingest.replay import TranscriptReplay
 from .ingest.rtms_ingest import RtmsIngest
 from .ingest.teamchat_ingest import TeamChatIngest
@@ -55,17 +61,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-async def preflight_models(settings) -> None:
+async def start_shared_client(settings) -> CopilotClient | None:
+    """Start the one Copilot CLI client shared by the detector and agent runner.
+
+    Warming it once at boot means the first detection and the first agent task
+    skip the multi-second CLI cold start. Returns None on failure so callers
+    fall back to lazy per-component clients.
+    """
+    client = CopilotClient(**settings.copilot_auth_kwargs())
+    try:
+        async with asyncio.timeout(120):
+            await client.start()
+        return client
+    except Exception:
+        log.warning("could not pre-start Copilot client — will start lazily", exc_info=True)
+        with contextlib.suppress(Exception):
+            await client.stop()
+        return None
+
+
+async def preflight_models(settings, client: CopilotClient | None) -> None:
     """Fail fast if a configured model isn't available to this account.
 
     Without this, an unavailable model surfaces much later as a swallowed
     exception inside the detector or agent runner — the pipeline just goes
     quiet, which is the hardest possible failure to debug live in a meeting.
     """
-    client = CopilotClient(**settings.copilot_auth_kwargs())
+    if client is None:
+        log.warning("no Copilot client — skipping model preflight")
+        return
     try:
-        async with asyncio.timeout(120):
-            await client.start()
+        async with asyncio.timeout(60):
             available = {getattr(m, "id", str(m)) for m in await client.list_models()}
     except TimeoutError:
         log.warning("model preflight timed out — continuing without validation")
@@ -73,9 +99,6 @@ async def preflight_models(settings) -> None:
     except Exception:
         log.warning("model preflight failed — continuing without validation", exc_info=True)
         return
-    finally:
-        with contextlib.suppress(Exception):
-            await client.stop()
 
     wanted = {"ATRIUM_MODEL": settings.model, "ATRIUM_DETECTOR_MODEL": settings.detector_model}
     missing = {k: v for k, v in wanted.items() if v not in available}
@@ -91,8 +114,9 @@ async def preflight_models(settings) -> None:
 
 async def run(args: argparse.Namespace) -> None:
     settings = get_settings()
+    copilot = await start_shared_client(settings)
     if not args.skip_preflight:
-        await preflight_models(settings)
+        await preflight_models(settings, copilot)
     bus = EventBus(asyncio.get_running_loop())
 
     store = Store(settings.db_path)
@@ -107,7 +131,14 @@ async def run(args: argparse.Namespace) -> None:
         surfaces.append(NullSurface())
     surface = CompositeSurface(surfaces)
 
-    orchestrator = Orchestrator(bus, store, surface, settings=settings)
+    orchestrator = Orchestrator(
+        bus,
+        store,
+        surface,
+        settings=settings,
+        runner=AgentRunner(store, settings, client=copilot),
+        detector=ActionItemDetector(store, settings=settings, client=copilot),
+    )
     hub.on_action = orchestrator.handle_panel_action
     hub.on_reply = orchestrator.handle_panel_reply
 

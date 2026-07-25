@@ -146,6 +146,42 @@ async def test_post_result_has_post_to_chat_and_nonempty_chat_message():
     assert msg["type"] == "result"
     assert msg["postToChat"] is True
     assert isinstance(msg["chatMessage"], str) and len(msg["chatMessage"]) > 0
+    # The chat message leads with the summary and never prepends its own icon.
+    assert msg["chatMessage"].startswith("Found 3 anomalies")
+    assert "✅" not in msg["chatMessage"]
+
+
+async def test_post_result_can_skip_chat_echo():
+    """When the agent already posted to chat, the result card must not repost."""
+    hub = PanelHub()
+    ws = FakeWS()
+    await hub.register("space-a", ws)
+    surface = PanelSurface(hub)
+
+    await surface.post_result(
+        "space-a",
+        task_id="task-1",
+        title="✅ Post a message",
+        summary='Posted: "one, two, three"',
+        artifact_urls=[],
+        post_to_chat=False,
+    )
+
+    msg = json.loads(ws.sent[-1])
+    assert msg["postToChat"] is False
+
+
+async def test_send_chat_message_broadcasts_verbatim():
+    hub = PanelHub()
+    ws = FakeWS()
+    await hub.register("space-a", ws)
+    surface = PanelSurface(hub)
+
+    await surface.send_chat_message("space-a", "one, two, three")
+
+    msg = json.loads(ws.sent[-1])
+    assert msg["type"] == "chat"
+    assert msg["message"] == "one, two, three"
 
 
 async def test_post_artifact_is_image_sets_flag_and_url():

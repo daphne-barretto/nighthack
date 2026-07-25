@@ -363,6 +363,7 @@ class TeamChatSurface(Surface):
         summary: str,
         artifact_urls: list[str],
         thread_id: str | None = None,
+        post_to_chat: bool = True,
     ) -> None:
         if not self._settings.team_chat_enabled:
             log.debug("TeamChatSurface.post_result: team_chat disabled, skipping")

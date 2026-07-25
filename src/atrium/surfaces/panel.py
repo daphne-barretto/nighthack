@@ -313,11 +313,13 @@ class PanelSurface(Surface):
         summary: str,
         artifact_urls: list[str],
         thread_id: str | None = None,
+        post_to_chat: bool = True,
     ) -> None:
-        # Concise chat message: title + one-line summary + first artifact URL.
-        # This is what the frontend calls zoomSdk.sendMessageToChat() with.
+        # Concise chat message: the summary (what the agent actually produced) plus the
+        # first artifact URL. The title already carries a status icon — don't add more.
+        # The frontend calls zoomSdk.sendMessageToChat() with this.
         first_url = artifact_urls[0] if artifact_urls else ""
-        chat_message = f"✅ {title} — {summary}"
+        chat_message = summary.strip() or title
         if first_url:
             chat_message += f"\n{first_url}"
 
@@ -330,12 +332,22 @@ class PanelSurface(Surface):
                     "title": title,
                     "summary": summary,
                     "artifactUrls": artifact_urls,
-                    "postToChat": True,
+                    "postToChat": post_to_chat,
                     "chatMessage": chat_message,
                 },
             )
         except Exception:
             log.exception("PanelSurface.post_result failed")
+
+    async def send_chat_message(self, space_id: str, message: str) -> None:
+        """Post *message* verbatim into the live meeting chat via the panel."""
+        try:
+            await self._hub.broadcast(
+                space_id,
+                {"type": "chat", "message": message},
+            )
+        except Exception:
+            log.exception("PanelSurface.send_chat_message failed")
 
     async def post_agent_progress(
         self,
@@ -353,6 +365,34 @@ class PanelSurface(Surface):
             )
         except Exception:
             log.exception("PanelSurface.post_agent_progress failed")
+
+    async def notify_pipeline(
+        self,
+        space_id: str,
+        *,
+        phase: str,
+        heard_count: int = 0,
+        speaker: str = "",
+        text: str = "",
+        detail: str = "",
+        running: int = 0,
+    ) -> None:
+        """Live verification strip: listening / detecting / running."""
+        try:
+            await self._hub.broadcast(
+                space_id,
+                {
+                    "type": "pipeline",
+                    "phase": phase,
+                    "heardCount": heard_count,
+                    "speaker": speaker,
+                    "text": text,
+                    "detail": detail,
+                    "running": running,
+                },
+            )
+        except Exception:
+            log.exception("PanelSurface.notify_pipeline failed")
 
     async def create_thread(self, space_id: str, root_message_id: str) -> str | None:
         # The panel has no native thread concept; taskId serves that role.

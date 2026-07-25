@@ -79,11 +79,21 @@ def _within(path_str: str, root: Path | None) -> bool:
     return True
 
 
-def _scan_shell(text: str) -> str | None:
+_REDIRECT_TARGET = re.compile(r">{1,2}\s*(/[^\s;|&)]+)")
+
+
+def _scan_shell(text: str, workspace: Path | None = None) -> str | None:
     lowered = text.lower()
     for pattern, label in _DANGEROUS_PATTERNS:
-        if pattern.search(lowered):
-            return label
+        if not pattern.search(lowered):
+            continue
+        if label == "redirect outside workspace" and workspace is not None:
+            # An absolute-path redirect that stays inside the task's own sandbox
+            # workspace is exactly what the agent is supposed to do.
+            targets = _REDIRECT_TARGET.findall(text)
+            if targets and all(_within(t, workspace) for t in targets):
+                continue
+        return label
     return None
 
 
@@ -134,7 +144,7 @@ def classify(request: object, workspace: Path | None = None) -> Assessment:
                 Risk.HIGH, "run a command outside the sandbox", detail=command,
                 reason="sandbox bypass requested",
             )
-        danger = _scan_shell(command)
+        danger = _scan_shell(command, workspace)
         if danger is not None:
             return Assessment(
                 Risk.HIGH, f"run a risky command ({danger})", detail=command, reason=danger
