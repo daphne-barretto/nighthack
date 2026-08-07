@@ -1,0 +1,17 @@
+{
+  "phases": {
+    "client_start": 2.4932915419340134,
+    "list_models": null,
+    "client_start_warm_1": 0.7521549999946728,
+    "client_start_warm_2": 0.4157117910217494
+  },
+  "models": [],
+  "fastpath": [],
+  "auth": {
+    "authenticated": true,
+    "auth_type": "gh-cli",
+    "login": "shashankmadala",
+    "status_message": "shashankmadala (via gh)"
+  },
+  "blocked": "JsonRpcError: JSON-RPC Error -32603: Request models.list failed with message: 403 \"unauthorized: not authorized to use this Copilot feature\\n\""
+}

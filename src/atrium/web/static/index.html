@@ -2,44 +2,93 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
   <title>Atrium</title>
   <link rel="stylesheet" href="styles.css">
-  <!-- Zoom Apps JS SDK — must be first script; fails gracefully in browser preview -->
+  <!-- Zoom Apps JS SDK. Must load before app.js; absent in browser preview, which
+       app.js handles by falling back to a copy-to-clipboard path for chat posts. -->
   <script src="https://appssdk.zoom.us/sdk.js"></script>
 </head>
 <body>
-  <div id="app">
-    <header class="panel-header">
-      <div class="logo">⚡ Atrium</div>
-      <div class="rtms-controls">
-        <span id="rtms-dot" class="status-dot dot-inactive" title="RTMS status"></span>
-        <button id="btn-start-atrium" class="btn btn-primary" disabled>Start Atrium</button>
-      </div>
-    </header>
+<div id="app" class="app">
 
-    <section id="verify-strip" class="verify-strip" aria-live="polite">
-      <div class="verify-row">
-        <span id="ws-pill" class="pill pill-bad">Server offline</span>
-        <span id="rtms-pill" class="pill pill-bad">RTMS off</span>
-        <span id="phase-pill" class="pill pill-idle">Idle</span>
-      </div>
-      <div id="heard-line" class="heard-line">Waiting for speech…</div>
-      <div id="work-line" class="work-line">No agent running</div>
-    </section>
-
-    <!-- Shown when running outside the Zoom client -->
-    <div id="connection-banner" class="banner banner-warning">
-      🖥 Browser preview — Zoom client not detected. Panel rendering in preview mode.
+  <!-- ── Header ───────────────────────────────────────────────────────────── -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">Atrium</span>
     </div>
+    <div class="topbar-right">
+      <button id="btn-transcript" class="icon-btn" type="button"
+              aria-label="Show what Atrium has heard" title="What Atrium has heard">
+        <span aria-hidden="true">☰</span>
+      </button>
+      <button id="btn-power" class="power" type="button" disabled>
+        <span class="power-dot" aria-hidden="true"></span>
+        <span id="power-label">Connecting…</span>
+      </button>
+    </div>
+  </header>
 
-    <main id="feed" class="feed" aria-live="polite" aria-label="Activity feed">
-      <div id="feed-empty" class="feed-empty">
-        Start Atrium, then ask for something concrete (e.g. “plot 1, 2, 3”).
-        Heard lines and proposals will show up here.
-      </div>
-    </main>
-  </div>
-  <script src="app.js"></script>
+  <!-- ── Live status ──────────────────────────────────────────────────────── -->
+  <section class="statusbar" aria-live="polite">
+    <div class="status-main">
+      <span id="phase-dot" class="phase-dot" aria-hidden="true"></span>
+      <span id="phase-text" class="phase-text">Not connected</span>
+      <span id="phase-count" class="phase-count"></span>
+    </div>
+    <div id="heard" class="heard" hidden>
+      <span class="heard-speaker" id="heard-speaker"></span>
+      <span class="heard-text" id="heard-text"></span>
+    </div>
+  </section>
+
+  <!-- Collapsible list of everything heard, so "is it even listening?" is answerable -->
+  <section id="transcript-panel" class="transcript" hidden aria-label="Heard in this meeting">
+    <div class="transcript-head">
+      <span>Heard in this meeting</span>
+      <button id="btn-transcript-close" class="link-btn" type="button">Close</button>
+    </div>
+    <ol id="transcript-list" class="transcript-list"></ol>
+    <p id="transcript-empty" class="transcript-empty">Nothing yet.</p>
+  </section>
+
+  <!-- ── Warnings ─────────────────────────────────────────────────────────── -->
+  <div id="banner" class="banner" hidden></div>
+
+  <!-- ── Feed ─────────────────────────────────────────────────────────────── -->
+  <main id="feed" class="feed" aria-live="polite" aria-label="Atrium activity">
+    <div id="empty" class="empty">
+      <div class="empty-mark" aria-hidden="true"></div>
+      <h2 class="empty-title">Atrium is in the room</h2>
+      <p class="empty-body">
+        Say <strong>“Atrium,&nbsp;…”</strong> out loud, or type below.
+      </p>
+      <ul class="empty-examples">
+        <li data-example="Atrium, what is 12 percent of 4,800?">
+          Atrium, what is 12% of 4,800?
+        </li>
+        <li data-example="Atrium, plot 82, 61 and 74 as a bar chart">
+          Atrium, plot 82, 61 and 74 as a bar chart
+        </li>
+        <li data-example="Atrium, summarize what we have decided so far">
+          Atrium, summarize what we’ve decided so far
+        </li>
+      </ul>
+    </div>
+  </main>
+
+  <!-- ── Composer ─────────────────────────────────────────────────────────── -->
+  <form id="composer" class="composer" autocomplete="off">
+    <input id="composer-input" class="composer-input" type="text"
+           placeholder="Ask Atrium…" aria-label="Ask Atrium">
+    <button id="composer-send" class="composer-send" type="submit" aria-label="Send">
+      <span aria-hidden="true">↑</span>
+    </button>
+  </form>
+
+</div>
+<script src="app.js"></script>
 </body>
 </html>
