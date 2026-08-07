@@ -57,12 +57,14 @@ class TeamChatSurface(Surface):
                 return self._token
             s = self._settings
             try:
+                # The Chatbot API uses `client_credentials`, NOT the
+                # Server-to-Server `account_credentials` grant. A Server-to-Server
+                # app cannot enable the Team Chat chatbot feature at all, so it
+                # can never hold `imchat:bot` and every send fails with 7010.
+                # This must be a *General* app with Chat enabled.
                 resp = await self._get_client().post(
                     _TOKEN_URL,
-                    params={
-                        "grant_type": "account_credentials",
-                        "account_id": s.zoom_account_id,
-                    },
+                    params={"grant_type": "client_credentials"},
                     auth=(s.zoom_client_id, s.zoom_client_secret),
                 )
                 resp.raise_for_status()
@@ -90,9 +92,14 @@ class TeamChatSurface(Surface):
             "account_id": s.zoom_account_id,
             "content": content,
         }
-        # Zoom threads chatbot replies via this top-level field (not inside content).
+        # `user_jid` is required on POST; without it Zoom returns a 500.
+        if s.zoom_default_channel_jid:
+            body.setdefault("user_jid", s.zoom_default_channel_jid)
+        # The chatbot threading field is `reply_to`. `reply_main_message_id`
+        # belongs to the separate user-level Send Chat Message API, so every
+        # threaded reply was silently posting unthreaded.
         if thread_id is not None:
-            body["reply_main_message_id"] = thread_id
+            body["reply_to"] = thread_id
         try:
             resp = await self._get_client().post(
                 _CHAT_URL,
@@ -116,9 +123,9 @@ class TeamChatSurface(Surface):
         if token is None:
             return
         s = self._settings
+        # PUT does not accept `to_jid` — it is addressed by message id alone.
         body: dict[str, Any] = {
             "robot_jid": s.zoom_bot_jid,
-            "to_jid": to_jid,
             "account_id": s.zoom_account_id,
             "content": content,
         }

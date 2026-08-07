@@ -1,609 +1,639 @@
-/* app.js — Atrium Panel
- * Vanilla ES2022, no build step, no dependencies beyond the Zoom Apps SDK.
- * Runs inside the Zoom App panel or in "browser preview" mode when the Zoom
- * client is not present.
+/* Atrium panel client.
+ *
+ * Runs inside the Zoom App panel (an embedded webview), or in a plain browser
+ * for development. No build step, no dependencies beyond the Zoom Apps SDK.
+ *
+ * Three things here are load-bearing and were each a live bug before:
+ *
+ *  1. **Only the leader posts to chat.** Every participant with the panel open
+ *     receives the same broadcast. If each one calls sendMessageToChat, a result
+ *     appears once per open panel. The server elects one leader per space and
+ *     tells it so; everyone else renders without posting.
+ *
+ *  2. **Replayed messages never post.** A panel that reconnects is caught up
+ *     from a server-side buffer. Those messages carry `replay: true` and are
+ *     rendered only — otherwise one dropped WebSocket re-posted the whole
+ *     backlog into the meeting.
+ *
+ *  3. **Chat posts are idempotent by id.** Belt and braces for the two above.
+ *
+ * All user- and agent-supplied text goes in via textContent. Nothing built from
+ * a server message is ever assigned to innerHTML.
  */
 'use strict';
 
-// ── Constants ─────────────────────────────────────────────────────────────────
-const MAX_PROGRESS_LINES = 30;
+// ── Constants ────────────────────────────────────────────────────────────────
 
-// ── State ─────────────────────────────────────────────────────────────────────
-let ws = null;
-let wsReconnectDelay = 1000;
-let meetingUuid = 'dev-space';
-let zoomAvailable = false;
-let progressContainer = null;
+const MAX_ACTIVITY_LINES = 40;
+const MAX_TRANSCRIPT_LINES = 200;
+const RECONNECT_MAX_MS = 15000;
 
-// Per-proposal tracking for countdown bar updates: taskId → { totalSeconds }
-const proposalMeta = {};
+// ── State ────────────────────────────────────────────────────────────────────
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+const state = {
+  ws: null,
+  reconnectMs: 750,
+  space: 'dev-space',
+  parentUuid: null,
+  userName: 'panel',
+  zoom: false,
+  leader: false,
+  postedChatIds: new Set(),
+  cards: new Map(),      // id -> {root, body, activity, ...}
+  proposals: new Map(),  // id -> {total}
+  heardCount: 0,
+};
 
-/** Escape all user-supplied text before inserting into HTML attributes or innerHTML. */
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+// ── DOM ──────────────────────────────────────────────────────────────────────
+
+const $ = (id) => document.getElementById(id);
+const el = {};
+for (const id of [
+  'feed', 'empty', 'banner', 'statusbar', 'phase-dot', 'phase-text', 'phase-count',
+  'heard', 'heard-speaker', 'heard-text', 'btn-power', 'power-label',
+  'btn-transcript', 'btn-transcript-close', 'transcript-panel', 'transcript-list',
+  'transcript-empty', 'composer', 'composer-input', 'composer-send',
+]) el[id] = $(id);
+
+// ── Small helpers ────────────────────────────────────────────────────────────
+
+function node(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text != null) n.textContent = String(text);
+  return n;
 }
 
-/** Only allow http/https URLs; everything else is mapped to '#'. */
+/** Only http(s) survives; anything else becomes inert. */
 function safeUrl(url) {
-  return /^https?:\/\//i.test(String(url)) ? url : '#';
-}
-
-function appendToFeed(el) {
-  const empty = document.getElementById('feed-empty');
-  if (empty) empty.remove();
-  document.getElementById('feed').appendChild(el);
-  el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  const s = String(url || '');
+  return /^https?:\/\//i.test(s) ? s : '';
 }
 
 function send(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(obj));
+    return true;
   }
+  return false;
 }
 
-function setPill(id, text, kind) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  el.textContent = text;
-  el.className = `pill pill-${kind}`;
+function atBottom() {
+  const f = el.feed;
+  return f.scrollHeight - f.scrollTop - f.clientHeight < 80;
 }
 
-function renderPipeline(msg) {
-  const phase = msg.phase || 'idle';
-  const labels = {
-    idle: ['Idle', 'idle'],
-    listening: ['Listening', 'ok'],
-    detecting: ['Detecting…', 'warn'],
-    proposing: ['Proposed', 'work'],
-    running: ['Agent running', 'work'],
-  };
-  const [label, kind] = labels[phase] || ['Idle', 'idle'];
-  const running = Number(msg.running || 0);
-  const phaseText = running > 0 && phase !== 'running'
-    ? `${label} · ${running} active`
-    : (phase === 'running' && msg.detail ? `Running: ${msg.detail}` : label);
-  setPill('phase-pill', phaseText, kind);
-
-  if (msg.text) {
-    const heard = document.getElementById('heard-line');
-    const count = msg.heardCount != null ? ` (#${msg.heardCount})` : '';
-    heard.innerHTML = `<strong>Heard${escapeHtml(count)}:</strong> ${escapeHtml(msg.speaker || '?')} — ${escapeHtml(msg.text)}`;
-  }
-  if (msg.detail || phase === 'listening' || phase === 'idle' || phase === 'detecting' || phase === 'proposing' || phase === 'running') {
-    const work = document.getElementById('work-line');
-    if (phase === 'running') {
-      work.innerHTML = `<strong>Working:</strong> ${escapeHtml(msg.detail || 'agent')}`;
-    } else if (phase === 'proposing') {
-      work.innerHTML = `<strong>Proposed:</strong> ${escapeHtml(msg.detail || 'action')}`;
-    } else if (phase === 'detecting') {
-      work.innerHTML = `<strong>Status:</strong> ${escapeHtml(msg.detail || 'Scanning…')}`;
-    } else if (msg.detail) {
-      work.innerHTML = `<strong>Status:</strong> ${escapeHtml(msg.detail)}`;
-    } else if (running === 0) {
-      work.textContent = 'No agent running';
-    }
-  }
+function addCard(root) {
+  if (el.empty && el.empty.parentNode) el.empty.remove();
+  const stick = atBottom();
+  el.feed.appendChild(root);
+  if (stick) el.feed.scrollTop = el.feed.scrollHeight;
+  return root;
 }
 
-// ── Zoom SDK init ─────────────────────────────────────────────────────────────
+function banner(text, level) {
+  if (!text) { el.banner.hidden = true; return; }
+  el.banner.textContent = text;
+  el.banner.dataset.level = level || 'warn';
+  el.banner.hidden = false;
+}
+
+// ── Status ───────────────────────────────────────────────────────────────────
+
+const PHASES = {
+  offline:   'Not connected',
+  idle:      'Idle',
+  listening: 'Listening',
+  thinking:  'Thinking',
+  working:   'Working',
+};
+
+function setStatus(phase, detail, running) {
+  el.statusbar.dataset.phase = phase;
+  el['phase-text'].textContent = detail || PHASES[phase] || phase;
+  const bits = [];
+  if (state.heardCount) bits.push(`${state.heardCount} heard`);
+  if (running) bits.push(`${running} running`);
+  el['phase-count'].textContent = bits.join(' · ');
+}
+
+// ── Zoom SDK ─────────────────────────────────────────────────────────────────
+
+const CAPABILITIES = [
+  'getRunningContext', 'getMeetingUUID', 'getUserContext',
+  'sendMessageToChat', 'startRTMS', 'stopRTMS', 'getRTMSStatus',
+  'onRTMSStatusChange',
+];
 
 async function initZoom() {
-  const banner = document.getElementById('connection-banner');
+  if (typeof zoomSdk === 'undefined') {
+    banner('Browser preview — Zoom not detected. Chat posting will offer a copy button.');
+    applySpaceFromQuery();
+    return;
+  }
   try {
-    await zoomSdk.config({
-      capabilities: [
-        'getRunningContext',
-        'getMeetingUUID',
-        'getMeetingContext',
-        'getUserContext',
-        'sendMessageToChat',
-        'showNotification',
-        'startRTMS',
-        'stopRTMS',
-        'getRTMSStatus',
-        'onRTMSStatusChange',
-        'onMessage',
-      ],
-      version: '0.16.0',
-    });
+    const cfg = await zoomSdk.config({ capabilities: CAPABILITIES, version: '0.16.0' });
+    state.zoom = true;
 
-    zoomAvailable = true;
-    banner.hidden = true;
-    document.getElementById('btn-start-atrium').disabled = false;
-
-    const uuidRes = await zoomSdk.getMeetingUUID();
-    if (uuidRes && uuidRes.meetingUUID) meetingUuid = uuidRes.meetingUUID;
-
-    zoomSdk.onRTMSStatusChange((data) => updateRtmsStatus(data));
-    const statusRes = await zoomSdk.getRTMSStatus();
-    updateRtmsStatus(statusRes);
-
-  } catch (err) {
-    console.warn('Zoom SDK unavailable (browser preview):', err && err.message);
-    banner.hidden = false;
-  }
-
-  // Query-param fallback: ?space=<id> lets you point at a specific space in a browser.
-  const spaceParam = new URLSearchParams(window.location.search).get('space');
-  if (meetingUuid === 'dev-space' && spaceParam) meetingUuid = spaceParam;
-}
-
-// ── RTMS controls ─────────────────────────────────────────────────────────────
-
-function updateRtmsStatus(status) {
-  const dot = document.getElementById('rtms-dot');
-  const btn = document.getElementById('btn-start-atrium');
-  const active = !!(status && (status.status === 'started' || status.isActive === true));
-  dot.className = `status-dot ${active ? 'dot-active' : 'dot-inactive'}`;
-  dot.title = active ? 'RTMS active' : 'RTMS inactive';
-  btn.textContent = active ? 'Stop Atrium' : 'Start Atrium';
-  btn.disabled = !zoomAvailable;
-  btn.onclick = active ? stopAtrium : startAtrium;
-  setPill('rtms-pill', active ? 'RTMS on' : 'RTMS off', active ? 'ok' : 'bad');
-}
-
-async function startAtrium() {
-  try { await zoomSdk.startRTMS(); }
-  catch (err) { console.error('startRTMS failed:', err); }
-}
-
-async function stopAtrium() {
-  try { await zoomSdk.stopRTMS(); }
-  catch (err) { console.error('stopRTMS failed:', err); }
-}
-
-// ── WebSocket ─────────────────────────────────────────────────────────────────
-
-function connectWs() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${proto}//${location.host}/ws/panel?space=${encodeURIComponent(meetingUuid)}`);
-
-  ws.addEventListener('open', () => {
-    wsReconnectDelay = 1000;
-    setPill('ws-pill', 'Server connected', 'ok');
-    send({ type: 'hello', meetingUuid, userName: 'panel' });
-  });
-
-  ws.addEventListener('message', (ev) => {
-    let data;
-    try { data = JSON.parse(ev.data); } catch { return; }
-    handleMessage(data);
-  });
-
-  ws.addEventListener('close', () => {
-    setPill('ws-pill', 'Server offline', 'bad');
-    setTimeout(() => {
-      wsReconnectDelay = Math.min(wsReconnectDelay * 2, 30000);
-      connectWs();
-    }, wsReconnectDelay);
-  });
-
-  ws.addEventListener('error', () => {
-    setPill('ws-pill', 'Server offline', 'bad');
-  });
-}
-
-// ── Message dispatch ──────────────────────────────────────────────────────────
-
-function handleMessage(msg) {
-  const handlers = {
-    proposal: renderProposal,
-    countdown: updateCountdown,
-    progress: renderProgress,
-    log: renderLog,
-    question: renderQuestion,
-    approval: renderApproval,
-    artifact: renderArtifact,
-    result: renderResult,
-    pipeline: renderPipeline,
-    chat: renderChat,
-  };
-  const fn = handlers[msg.type];
-  if (fn) fn(msg);
-  else console.debug('Unknown panel message type:', msg.type);
-}
-
-// ── Proposal card ─────────────────────────────────────────────────────────────
-
-function renderProposal(msg) {
-  const card = document.createElement('div');
-  card.className = 'card card-proposal';
-  card.dataset.taskId = msg.taskId;
-
-  // Header row: label + live countdown timer
-  const hdr = document.createElement('div');
-  hdr.className = 'card-header';
-  const lbl = document.createElement('span');
-  lbl.className = 'card-label';
-  lbl.textContent = '🚀 Proposed Action';
-  const timer = document.createElement('span');
-  timer.className = 'proposal-timer';
-  timer.id = `timer-${msg.taskId}`;
-  timer.textContent = `${msg.seconds}s`;
-  hdr.append(lbl, timer);
-
-  const titleEl = document.createElement('h3');
-  titleEl.className = 'proposal-title';
-  titleEl.textContent = msg.title;
-
-  const briefEl = document.createElement('p');
-  briefEl.className = 'proposal-brief';
-  briefEl.id = `brief-${msg.taskId}`;
-  briefEl.textContent = msg.brief;
-
-  card.append(hdr, titleEl, briefEl);
-
-  // Evidence quotes (from transcript)
-  if (msg.evidence && msg.evidence.length) {
-    const ul = document.createElement('ul');
-    ul.className = 'evidence-list';
-    for (const quote of msg.evidence) {
-      const li = document.createElement('li');
-      li.className = 'evidence-quote';
-      li.textContent = `"${quote}"`;
-      ul.appendChild(li);
+    // A capability missing from the Marketplace app does NOT fail config() —
+    // it comes back here and then throws 40316 at the moment you use it.
+    // Surfacing it now turns a mystifying runtime failure into a setup note.
+    if (cfg && cfg.unsupportedApis && cfg.unsupportedApis.length) {
+      banner(`Zoom app is missing: ${cfg.unsupportedApis.join(', ')} — enable these under Add APIs.`);
     }
-    card.appendChild(ul);
+
+    try {
+      const uuid = await zoomSdk.getMeetingUUID();
+      if (uuid && uuid.meetingUUID) {
+        state.space = uuid.meetingUUID;
+        // In a breakout room meetingUUID is the *breakout*, which RTMS never
+        // publishes to. Keep the parent so the server can fall back to it.
+        state.parentUuid = uuid.parentUUID || null;
+      }
+    } catch (e) { console.warn('getMeetingUUID failed', e); }
+
+    try {
+      const user = await zoomSdk.getUserContext();
+      if (user && user.screenName) state.userName = user.screenName;
+    } catch { /* identity is a nicety, not a requirement */ }
+
+    await initRtmsControls();
+  } catch (err) {
+    console.warn('Zoom SDK config failed:', err);
+    banner('Zoom SDK unavailable — running in preview mode.');
   }
+  applySpaceFromQuery();
+}
 
-  // Animated countdown bar
-  const barWrap = document.createElement('div');
-  barWrap.className = 'countdown-bar-wrap';
-  const bar = document.createElement('div');
-  bar.className = 'countdown-bar';
-  bar.id = `bar-${msg.taskId}`;
-  bar.style.width = '100%';
-  barWrap.appendChild(bar);
-  card.appendChild(barWrap);
+function applySpaceFromQuery() {
+  const q = new URLSearchParams(location.search).get('space');
+  if (q && state.space === 'dev-space') state.space = q;
+}
 
-  // Action buttons
-  const actions = document.createElement('div');
-  actions.className = 'card-actions';
+async function initRtmsControls() {
+  let live = false;
+  try {
+    const res = await zoomSdk.getRTMSStatus();
+    live = readRtmsStatus(res);
+  } catch (err) {
+    // Older desktop client, or the API is not enabled on the Marketplace app.
+    console.warn('getRTMSStatus unavailable:', err);
+    el['power-label'].textContent = 'RTMS n/a';
+    el['btn-power'].disabled = true;
+    return;
+  }
+  try {
+    zoomSdk.onRTMSStatusChange((e) => {
+      // The event is flat and adds 'resumed'; the getter is not. Different shapes.
+      const on = !!e && (e.status === 'started' || e.status === 'resumed');
+      paintPower(on);
+    });
+  } catch (err) { console.warn('onRTMSStatusChange unavailable:', err); }
+  paintPower(live);
+}
 
-  const cancelBtn = document.createElement('button');
-  cancelBtn.className = 'btn btn-danger';
-  cancelBtn.textContent = 'Cancel';
-  cancelBtn.addEventListener('click', () => {
-    send({ type: 'action', action: 'cancel', taskId: msg.taskId });
-    card.remove();
-    delete proposalMeta[msg.taskId];
+/** getRTMSStatus resolves to { rtmsStatus: [ {status}, ... ] }. */
+function readRtmsStatus(res) {
+  const list = res && res.rtmsStatus;
+  if (!Array.isArray(list)) return false;
+  return list.some((s) => s && (s.status === 'started' || s.status === 'paused'));
+}
+
+function paintPower(live) {
+  el['btn-power'].disabled = false;
+  el['btn-power'].classList.toggle('is-live', live);
+  el['power-label'].textContent = live ? 'Listening' : 'Start';
+  el['btn-power'].onclick = async () => {
+    el['btn-power'].disabled = true;
+    try {
+      if (live) await zoomSdk.stopRTMS();
+      else await zoomSdk.startRTMS();
+    } catch (err) {
+      console.error('RTMS toggle failed:', err);
+      banner(`Could not ${live ? 'stop' : 'start'} RTMS: ${err && err.message || err}`, 'error');
+    } finally {
+      el['btn-power'].disabled = false;
+    }
+  };
+}
+
+// ── WebSocket ────────────────────────────────────────────────────────────────
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${location.host}/ws/panel?space=${encodeURIComponent(state.space)}`;
+  state.ws = new WebSocket(url);
+
+  state.ws.addEventListener('open', () => {
+    state.reconnectMs = 750;
+    setStatus('listening');
+    send({
+      type: 'hello',
+      meetingUuid: state.space,
+      parentUuid: state.parentUuid,
+      userName: state.userName,
+      zoom: state.zoom,
+    });
   });
 
-  const editBtn = document.createElement('button');
-  editBtn.className = 'btn btn-secondary';
-  editBtn.textContent = 'Edit brief';
-  editBtn.addEventListener('click', () => startEditBrief(msg.taskId));
-
-  actions.append(cancelBtn, editBtn);
-  card.appendChild(actions);
-
-  proposalMeta[msg.taskId] = { totalSeconds: msg.seconds };
-  appendToFeed(card);
-}
-
-function updateCountdown(msg) {
-  const meta = proposalMeta[msg.taskId];
-  if (!meta) return;
-  const timerEl = document.getElementById(`timer-${msg.taskId}`);
-  const barEl = document.getElementById(`bar-${msg.taskId}`);
-  if (timerEl) timerEl.textContent = `${msg.secondsLeft}s`;
-  if (barEl) {
-    const pct = Math.max(0, (msg.secondsLeft / meta.totalSeconds) * 100);
-    barEl.style.width = `${pct}%`;
-    barEl.classList.toggle('bar-urgent', pct < 30);
-  }
-}
-
-function startEditBrief(taskId) {
-  const briefEl = document.getElementById(`brief-${taskId}`);
-  if (!briefEl) return;
-  const original = briefEl.textContent;
-  const ta = document.createElement('textarea');
-  ta.className = 'edit-brief-input';
-  ta.value = original;
-  briefEl.replaceWith(ta);
-  ta.focus();
-  ta.addEventListener('blur', () => {
-    const updated = ta.value.trim() || original;
-    const p = document.createElement('p');
-    p.className = 'proposal-brief';
-    p.id = `brief-${taskId}`;
-    p.textContent = updated;
-    ta.replaceWith(p);
-    send({ type: 'action', action: 'edit', taskId, value: updated });
+  state.ws.addEventListener('message', (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    try { dispatch(msg); } catch (err) { console.error('panel render failed', msg, err); }
   });
+
+  state.ws.addEventListener('close', () => {
+    setStatus('offline');
+    state.leader = false;
+    setTimeout(connect, state.reconnectMs);
+    state.reconnectMs = Math.min(state.reconnectMs * 2, RECONNECT_MAX_MS);
+  });
+
+  state.ws.addEventListener('error', () => setStatus('offline'));
 }
 
-// ── Progress feed ─────────────────────────────────────────────────────────────
-// All progress lines share a single scrolling container capped at MAX_PROGRESS_LINES.
+// ── Dispatch ─────────────────────────────────────────────────────────────────
 
-function getProgressFeed() {
-  if (progressContainer) return progressContainer;
-  progressContainer = document.createElement('div');
-  progressContainer.className = 'progress-feed';
-  appendToFeed(progressContainer);
-  return progressContainer;
-}
-
-function renderProgress(msg) {
-  const feed = getProgressFeed();
-  const line = document.createElement('div');
-  line.className = 'progress-line';
-  line.textContent = `🔧 ${msg.toolName} · ${msg.detail}`;
-  feed.appendChild(line);
-  while (feed.children.length > MAX_PROGRESS_LINES) {
-    feed.removeChild(feed.firstChild);
+function dispatch(msg) {
+  switch (msg.type) {
+    case 'role':          state.leader = !!msg.leader; break;
+    case 'status':        onStatus(msg); break;
+    case 'heard':         onHeard(msg); break;
+    case 'notice':        banner(msg.text, msg.level); break;
+    case 'answer':        renderAnswer(msg); break;
+    case 'task':          renderTask(msg); break;
+    case 'task.activity': renderActivity(msg); break;
+    case 'task.done':     renderTaskDone(msg); break;
+    case 'artifact':      renderArtifact(msg); break;
+    case 'proposal':      renderProposal(msg); break;
+    case 'countdown':     renderCountdown(msg); break;
+    case 'suggestion':    renderSuggestion(msg); break;
+    case 'question':      renderQuestion(msg); break;
+    case 'chat':          postToChat(msg.id, msg.message, null, msg.replay); break;
+    default:              console.debug('unknown panel message', msg.type);
   }
-  feed.scrollTop = feed.scrollHeight;
 }
 
-// ── Log ───────────────────────────────────────────────────────────────────────
-
-function renderLog(msg) {
-  const el = document.createElement('div');
-  el.className = 'log-line';
-  el.textContent = msg.text;
-  appendToFeed(el);
+function onStatus(msg) {
+  if (typeof msg.heard === 'number') state.heardCount = msg.heard;
+  setStatus(msg.phase || 'listening', msg.detail, msg.running);
 }
 
-// ── Direct chat post (agent's post_chat_message tool) ─────────────────────────
+function onHeard(msg) {
+  el.heard.hidden = false;
+  el['heard-speaker'].textContent = `${msg.speaker || '?'}:`;
+  el['heard-text'].textContent = msg.text || '';
 
-function renderChat(msg) {
-  const el = document.createElement('div');
-  el.className = 'log-line';
-  const text = document.createElement('span');
-  text.textContent = `💬 ${msg.message} `;
-  const status = document.createElement('span');
-  status.className = 'chat-status';
-  el.append(text, status);
-  appendToFeed(el);
-  postToMeetingChat(null, msg.message, status);
+  const li = node('li');
+  li.appendChild(node('b', null, `${msg.speaker || '?'} `));
+  li.appendChild(document.createTextNode(msg.text || ''));
+  el['transcript-list'].appendChild(li);
+  while (el['transcript-list'].children.length > MAX_TRANSCRIPT_LINES) {
+    el['transcript-list'].removeChild(el['transcript-list'].firstChild);
+  }
+  el['transcript-empty'].hidden = true;
 }
 
-// ── Question card ─────────────────────────────────────────────────────────────
+// ── Cards ────────────────────────────────────────────────────────────────────
 
-function renderQuestion(msg) {
-  const card = document.createElement('div');
-  card.className = 'card card-question';
+function shell(kind, label) {
+  const root = node('div', `card is-${kind}`);
+  const head = node('div', 'card-head');
+  head.appendChild(node('span', null, label));
+  root.appendChild(head);
+  return { root, head };
+}
 
-  const hdr = document.createElement('div');
-  hdr.className = 'card-header';
-  const lbl = document.createElement('span');
-  lbl.className = 'card-label';
-  lbl.textContent = '❓ Question';
-  hdr.appendChild(lbl);
+function renderAnswer(msg) {
+  const { root } = shell('answer', '💬 Answer');
+  if (msg.question) root.appendChild(node('h3', 'card-title', msg.question));
+  root.appendChild(node('p', 'card-body is-answer', msg.text || ''));
 
-  const qText = document.createElement('p');
-  qText.className = 'question-text';
-  qText.textContent = msg.question;
+  const receipt = node('div', 'receipt');
+  root.appendChild(receipt);
+  addCard(root);
 
-  const choicesDiv = document.createElement('div');
-  choicesDiv.className = 'choice-buttons';
+  if (msg.postToChat) postToChat(msg.id, msg.text, receipt, msg.replay);
+}
 
-  const disableCard = () => card.querySelectorAll('button, input').forEach(el => { el.disabled = true; });
+function renderTask(msg) {
+  const { root, head } = shell('task', '⚙️ Working');
+  const spinner = node('span', 'thinking');
+  spinner.append(node('i'), node('i'), node('i'));
+  head.appendChild(node('span', 'spacer'));
+  head.appendChild(spinner);
 
-  for (const choice of (msg.choices || [])) {
-    const btn = document.createElement('button');
-    btn.className = 'btn btn-choice';
-    btn.textContent = choice;
-    btn.addEventListener('click', () => {
-      send({ type: 'reply', taskId: msg.taskId, text: choice });
-      disableCard();
-    });
-    choicesDiv.appendChild(btn);
+  root.appendChild(node('h3', 'card-title', msg.title || 'Task'));
+  if (msg.brief) root.appendChild(node('p', 'card-body', msg.brief));
+
+  const activity = node('div', 'activity');
+  root.appendChild(activity);
+
+  const actions = node('div', 'actions');
+  const stop = node('button', 'btn btn-danger', 'Stop');
+  stop.addEventListener('click', () => {
+    send({ type: 'action', action: 'cancel', id: msg.id });
+    stop.disabled = true;
+    stop.textContent = 'Stopping…';
+  });
+  actions.appendChild(stop);
+  root.appendChild(actions);
+
+  state.cards.set(msg.id, { root, activity, actions, spinner });
+  addCard(root);
+}
+
+function renderActivity(msg) {
+  const card = state.cards.get(msg.id);
+  if (!card) return;
+  const line = node('div', 'activity-line');
+  line.appendChild(node('b', null, msg.ok === false ? '⨯ ' : '· '));
+  line.appendChild(document.createTextNode(
+    `${msg.tool || ''}${msg.detail ? ' ' + msg.detail : ''}`.trim(),
+  ));
+  card.activity.appendChild(line);
+  while (card.activity.children.length > MAX_ACTIVITY_LINES) {
+    card.activity.removeChild(card.activity.firstChild);
+  }
+  card.activity.scrollTop = card.activity.scrollHeight;
+}
+
+function renderTaskDone(msg) {
+  const card = state.cards.get(msg.id);
+  const failed = msg.status === 'failed' || msg.status === 'stopped';
+  const root = card ? card.root : shell(failed ? 'failed' : 'done', '✅ Done').root;
+
+  if (card) {
+    card.root.classList.remove('is-task');
+    card.root.classList.add(failed ? 'is-failed' : 'is-done');
+    if (card.spinner) card.spinner.remove();
+    if (card.actions) card.actions.remove();
+    const label = card.root.querySelector('.card-head span');
+    if (label) label.textContent = failed ? '⚠️ Stopped' : '✅ Done';
   }
 
-  const freeformRow = document.createElement('div');
-  freeformRow.className = 'freeform-row';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'freeform-input';
-  input.placeholder = 'Or type a response…';
-  const sendBtn = document.createElement('button');
-  sendBtn.className = 'btn btn-secondary';
-  sendBtn.textContent = 'Send';
-  const submitFreeform = () => {
-    const text = input.value.trim();
-    if (!text) return;
-    send({ type: 'reply', taskId: msg.taskId, text });
-    input.value = '';
-    disableCard();
-  };
-  sendBtn.addEventListener('click', submitFreeform);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitFreeform(); });
-  freeformRow.append(input, sendBtn);
+  if (msg.summary) {
+    const body = node('p', 'card-body is-answer', msg.summary);
+    root.appendChild(body);
+  }
+  const receipt = node('div', 'receipt');
+  root.appendChild(receipt);
+  if (!card) addCard(root);
+  else if (atBottom()) el.feed.scrollTop = el.feed.scrollHeight;
 
-  card.append(hdr, qText, choicesDiv, freeformRow);
-  appendToFeed(card);
+  if (msg.postToChat && msg.chatMessage) {
+    postToChat(msg.id, msg.chatMessage, receipt, msg.replay);
+  }
+  state.cards.delete(msg.id);
 }
-
-// ── Approval card ─────────────────────────────────────────────────────────────
-
-function renderApproval(msg) {
-  const card = document.createElement('div');
-  card.className = 'card card-approval';
-
-  const hdr = document.createElement('div');
-  hdr.className = 'card-header';
-  const lbl = document.createElement('span');
-  lbl.className = 'card-label';
-  lbl.textContent = '🔐 Approval Required';
-  hdr.appendChild(lbl);
-
-  const summaryEl = document.createElement('p');
-  summaryEl.className = 'approval-summary';
-  summaryEl.textContent = msg.summary;
-
-  const detailEl = document.createElement('p');
-  detailEl.className = 'approval-detail';
-  detailEl.textContent = msg.detail;
-
-  const actions = document.createElement('div');
-  actions.className = 'card-actions';
-
-  const makeBtn = (label, cssClass, action) => {
-    const btn = document.createElement('button');
-    btn.className = `btn ${cssClass}`;
-    btn.textContent = label;
-    btn.addEventListener('click', () => {
-      send({ type: 'action', action, requestId: msg.requestId, taskId: msg.taskId });
-      actions.querySelectorAll('button').forEach(b => { b.disabled = true; });
-      card.classList.add('resolved');
-    });
-    return btn;
-  };
-
-  actions.append(makeBtn('Approve', 'btn-success', 'approve'), makeBtn('Deny', 'btn-danger', 'deny'));
-  card.append(hdr, summaryEl, detailEl, actions);
-  appendToFeed(card);
-}
-
-// ── Artifact card ─────────────────────────────────────────────────────────────
 
 function renderArtifact(msg) {
-  const card = document.createElement('div');
-  card.className = 'card card-artifact';
+  const { root } = shell('done', msg.isImage ? '🖼️ Artifact' : '📎 Artifact');
+  root.appendChild(node('h3', 'card-title', msg.filename || 'file'));
 
-  const hdr = document.createElement('div');
-  hdr.className = 'card-header';
-  const lbl = document.createElement('span');
-  lbl.className = 'card-label';
-  lbl.textContent = msg.isImage ? `🖼️ ${msg.filename}` : `📎 ${msg.filename}`;
-  hdr.appendChild(lbl);
-  card.appendChild(hdr);
-
-  if (msg.isImage) {
-    // The chart appears inline while the meeting is still happening.
+  const url = safeUrl(msg.url);
+  if (msg.isImage && url) {
     const img = document.createElement('img');
-    img.src = safeUrl(msg.url);
-    img.alt = msg.caption || msg.filename;
-    img.className = 'artifact-image';
+    img.className = 'artifact-img';
+    img.src = url;
+    img.alt = msg.caption || msg.filename || 'artifact';
     img.loading = 'lazy';
-    card.appendChild(img);
-  } else {
-    const p = document.createElement('p');
-    p.className = 'artifact-filename';
+    img.addEventListener('click', () => lightbox(url));
+    img.addEventListener('error', () => {
+      img.replaceWith(node('p', 'artifact-meta', 'Preview unavailable — open the link below.'));
+    });
+    root.appendChild(img);
+  }
+  if (url) {
     const a = document.createElement('a');
-    a.href = safeUrl(msg.url);
-    a.textContent = msg.filename;
+    a.className = 'artifact-link';
+    a.href = url;
+    a.textContent = msg.filename || url;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
-    p.appendChild(a);
-    card.appendChild(p);
+    root.appendChild(a);
   }
-
-  if (msg.caption) {
-    const cap = document.createElement('p');
-    cap.className = 'artifact-caption';
-    cap.textContent = msg.caption;
-    card.appendChild(cap);
+  if (msg.caption && msg.caption !== msg.filename) {
+    root.appendChild(node('p', 'artifact-meta', msg.caption));
   }
-
-  appendToFeed(card);
+  addCard(root);
 }
 
-// ── Result card ───────────────────────────────────────────────────────────────
-
-function renderResult(msg) {
-  const card = document.createElement('div');
-  card.className = 'card card-result';
-
-  const hdr = document.createElement('div');
-  hdr.className = 'card-header';
-  const lbl = document.createElement('span');
-  lbl.className = 'card-label';
-  lbl.textContent = '✅ Result';
-  hdr.appendChild(lbl);
-
-  const titleEl = document.createElement('h3');
-  titleEl.className = 'result-title';
-  titleEl.textContent = msg.title;
-
-  const summaryEl = document.createElement('p');
-  summaryEl.className = 'result-summary';
-  summaryEl.textContent = msg.summary;
-
-  card.append(hdr, titleEl, summaryEl);
-
-  if (msg.artifactUrls && msg.artifactUrls.length) {
-    const ul = document.createElement('ul');
-    ul.className = 'artifact-urls';
-    for (const u of msg.artifactUrls) {
-      const li = document.createElement('li');
-      const a = document.createElement('a');
-      a.href = safeUrl(u);
-      a.textContent = u;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      li.appendChild(a);
-      ul.appendChild(li);
-    }
-    card.appendChild(ul);
-  }
-
-  const chatStatus = document.createElement('div');
-  chatStatus.className = 'chat-status';
-  card.appendChild(chatStatus);
-
-  appendToFeed(card);
-
-  // Post concise result text to the live meeting chat via the Zoom Apps SDK.
-  if (msg.postToChat && msg.chatMessage) {
-    postToMeetingChat(msg.taskId, msg.chatMessage, chatStatus);
-  }
+function lightbox(url) {
+  const box = node('div', 'lightbox');
+  const img = document.createElement('img');
+  img.src = url;
+  box.appendChild(img);
+  box.addEventListener('click', () => box.remove());
+  document.body.appendChild(box);
 }
 
-async function postToMeetingChat(taskId, chatMessage, statusEl) {
-  if (zoomAvailable) {
+function renderProposal(msg) {
+  const { root, head } = shell('proposal', '🔔 About to start');
+  const timer = node('span', 'timer', `${msg.seconds}s`);
+  head.appendChild(node('span', 'spacer'));
+  head.appendChild(timer);
+
+  root.appendChild(node('h3', 'card-title', msg.title || ''));
+  if (msg.brief) root.appendChild(node('p', 'card-body', msg.brief));
+
+  if (Array.isArray(msg.evidence) && msg.evidence.length) {
+    const ul = node('ul', 'evidence');
+    for (const q of msg.evidence.slice(0, 3)) ul.appendChild(node('li', null, `“${q}”`));
+    root.appendChild(ul);
+  }
+
+  const bar = node('div', 'countdown');
+  const fill = node('div', 'countdown-fill');
+  bar.appendChild(fill);
+  root.appendChild(bar);
+
+  const actions = node('div', 'actions');
+  const cancel = node('button', 'btn btn-danger', 'Cancel');
+  cancel.addEventListener('click', () => {
+    send({ type: 'action', action: 'cancel', id: msg.id });
+    root.remove();
+    state.proposals.delete(msg.id);
+  });
+  const now = node('button', 'btn btn-primary', 'Run now');
+  now.addEventListener('click', () => {
+    send({ type: 'action', action: 'run', id: msg.id });
+    actions.remove();
+    bar.remove();
+  });
+  actions.append(now, cancel);
+  root.appendChild(actions);
+
+  state.proposals.set(msg.id, { total: Math.max(1, msg.seconds || 1), timer, fill, root });
+  addCard(root);
+}
+
+function renderCountdown(msg) {
+  const p = state.proposals.get(msg.id);
+  if (!p) return;
+  const left = Math.max(0, msg.secondsLeft || 0);
+  p.timer.textContent = `${left}s`;
+  const pct = Math.max(0, Math.min(100, (left / p.total) * 100));
+  p.fill.style.width = `${pct}%`;
+  p.fill.classList.toggle('is-urgent', pct < 34);
+}
+
+function renderSuggestion(msg) {
+  const { root } = shell('suggestion', '💡 Suggestion');
+  root.appendChild(node('h3', 'card-title', msg.title || ''));
+  if (msg.brief) root.appendChild(node('p', 'card-body', msg.brief));
+  if (Array.isArray(msg.signals) && msg.signals.length) {
+    const chips = node('div', 'chips');
+    for (const s of msg.signals.slice(0, 4)) chips.appendChild(node('span', 'chip', s));
+    root.appendChild(chips);
+  }
+
+  const actions = node('div', 'actions');
+  const run = node('button', 'btn btn-primary', 'Do it');
+  run.addEventListener('click', () => {
+    send({ type: 'action', action: 'run', id: msg.id });
+    root.remove();
+  });
+  const dismiss = node('button', 'btn', 'Dismiss');
+  dismiss.addEventListener('click', () => {
+    send({ type: 'action', action: 'dismiss', id: msg.id });
+    root.remove();
+  });
+  actions.append(run, dismiss);
+  root.appendChild(actions);
+  addCard(root);
+}
+
+function renderQuestion(msg) {
+  const { root } = shell('proposal', '❓ Atrium asks');
+  root.appendChild(node('p', 'card-body is-answer', msg.question || ''));
+
+  const actions = node('div', 'actions');
+  const answer = (value) => {
+    send({ type: 'action', action: 'answer', id: msg.id, requestId: msg.requestId, value });
+    actions.querySelectorAll('button, input').forEach((b) => { b.disabled = true; });
+  };
+  for (const choice of (msg.choices || []).slice(0, 4)) {
+    const b = node('button', 'btn', choice);
+    b.addEventListener('click', () => answer(choice));
+    actions.appendChild(b);
+  }
+  root.appendChild(actions);
+
+  const row = node('div', 'actions');
+  const input = document.createElement('input');
+  input.className = 'composer-input';
+  input.placeholder = 'Type a reply…';
+  const go = node('button', 'btn btn-primary', 'Send');
+  const submit = () => {
+    const v = input.value.trim();
+    if (v) { answer(v); input.disabled = true; go.disabled = true; }
+  };
+  go.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  row.append(input, go);
+  root.appendChild(row);
+  addCard(root);
+}
+
+// ── Posting into the meeting chat ────────────────────────────────────────────
+
+async function postToChat(id, message, receipt, replay) {
+  if (!message) return;
+
+  // Catch-up traffic is for rendering only. Re-posting it is how a single
+  // dropped socket used to spam the meeting with its whole backlog.
+  if (replay) {
+    if (receipt) { receipt.className = 'receipt'; receipt.textContent = 'already posted'; }
+    return;
+  }
+  // One post per message, and only from the elected leader.
+  const key = id || message;
+  if (state.postedChatIds.has(key)) return;
+  if (!state.leader) {
+    if (receipt) { receipt.className = 'receipt'; receipt.textContent = 'posted by another panel'; }
+    return;
+  }
+  state.postedChatIds.add(key);
+
+  if (state.zoom) {
     try {
-      await zoomSdk.sendMessageToChat({ message: chatMessage });
-      send({ type: 'chat_sent', taskId });
-      const conf = document.createElement('span');
-      conf.className = 'chat-confirm';
-      conf.textContent = '📤 posted to meeting chat ✓';
-      statusEl.appendChild(conf);
+      await zoomSdk.sendMessageToChat({ message });
+      send({ type: 'chat.ack', id, ok: true });
+      if (receipt) { receipt.className = 'receipt is-ok'; receipt.textContent = '📤 posted to meeting chat'; }
       return;
     } catch (err) {
       console.warn('sendMessageToChat failed:', err);
+      send({ type: 'chat.ack', id, ok: false, error: String(err && err.message || err) });
+      state.postedChatIds.delete(key);
     }
+  } else {
+    send({ type: 'chat.ack', id, ok: false, error: 'no zoom sdk' });
   }
 
-  // Fallback: give the user a one-click copy button.
-  const note = document.createElement('span');
-  note.className = 'chat-fallback';
-  note.textContent = '⚠️ Could not auto-post to chat. ';
-  const copyBtn = document.createElement('button');
-  copyBtn.className = 'btn btn-secondary btn-small';
-  copyBtn.textContent = 'Copy to clipboard';
-  copyBtn.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(chatMessage);
-    } catch {
-      // Older-browser textarea fallback
+  // Fall back to something the human can act on rather than losing the message.
+  if (!receipt) return;
+  receipt.className = 'receipt is-warn';
+  receipt.textContent = 'Could not post automatically. ';
+  const copy = node('button', 'btn', 'Copy');
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(message); }
+    catch {
       const ta = document.createElement('textarea');
-      ta.value = chatMessage;
+      ta.value = message;
       ta.style.cssText = 'position:fixed;opacity:0';
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
-      document.body.removeChild(ta);
+      ta.remove();
     }
-    copyBtn.textContent = 'Copied ✓';
-    setTimeout(() => { copyBtn.textContent = 'Copy to clipboard'; }, 2000);
+    copy.textContent = 'Copied ✓';
+    setTimeout(() => { copy.textContent = 'Copy'; }, 2000);
   });
-  statusEl.append(note, copyBtn);
+  receipt.appendChild(copy);
 }
 
-// ── Bootstrap ─────────────────────────────────────────────────────────────────
+// ── Composer & chrome ────────────────────────────────────────────────────────
+
+function ask(text) {
+  const t = String(text || '').trim();
+  if (!t) return;
+  if (!send({ type: 'ask', text: t })) {
+    banner('Not connected to Atrium — retrying…', 'error');
+    return;
+  }
+  const { root } = shell('answer', '🙋 You');
+  root.appendChild(node('p', 'card-body is-answer', t));
+  addCard(root);
+  el['composer-input'].value = '';
+}
+
+function wireChrome() {
+  el.composer.addEventListener('submit', (e) => {
+    e.preventDefault();
+    ask(el['composer-input'].value);
+  });
+
+  const toggle = (show) => {
+    el['transcript-panel'].hidden = !show;
+    el['btn-transcript'].setAttribute('aria-expanded', String(show));
+  };
+  el['btn-transcript'].addEventListener('click', () => toggle(el['transcript-panel'].hidden));
+  el['btn-transcript-close'].addEventListener('click', () => toggle(false));
+
+  // The empty-state examples double as one-tap demo triggers.
+  document.querySelectorAll('.empty-examples li[data-example]').forEach((li) => {
+    li.addEventListener('click', () => ask(li.dataset.example));
+  });
+}
+
+// ── Boot ─────────────────────────────────────────────────────────────────────
 
 (async () => {
-  await initZoom();
-  connectWs();
+  wireChrome();
+  setStatus('offline');
+  // Zoom init must not be able to prevent the socket from opening: a panel with
+  // no server connection shows nothing at all, which is the worst failure mode.
+  try { await initZoom(); } catch (err) { console.error('Zoom init failed', err); }
+  connect();
 })();

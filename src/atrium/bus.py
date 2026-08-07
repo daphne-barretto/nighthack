@@ -23,10 +23,14 @@ Handler = Callable[[Any], Awaitable[None]]
 
 
 class EventBus:
-    def __init__(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop | None = None, *, maxsize: int = 512
+    ) -> None:
         self._loop = loop
+        self._maxsize = maxsize
         self._queues: list[asyncio.Queue] = []
         self._handlers: dict[str, list[Handler]] = {}
+        self.dropped = 0
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -34,12 +38,27 @@ class EventBus:
     # -- publishing ---------------------------------------------------------
 
     def publish_nowait(self, event: Any) -> None:
-        """Publish from the asyncio loop thread."""
+        """Publish from the asyncio loop thread.
+
+        Queues are bounded. An unbounded queue in front of a stalled consumer
+        does not preserve data, it just converts a visible backlog into an
+        invisible memory leak — so overflow drops the *oldest* event (the least
+        relevant thing said) and says so.
+        """
         for queue in list(self._queues):
             try:
                 queue.put_nowait(event)
-            except asyncio.QueueFull:  # pragma: no cover - unbounded queues in practice
-                log.warning("event bus queue full, dropping %r", event)
+            except asyncio.QueueFull:
+                self.dropped += 1
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(event)
+                if self.dropped % 25 == 1:
+                    log.warning(
+                        "event bus backlog full (%d dropped) — a consumer is stalled",
+                        self.dropped,
+                    )
 
     def publish_threadsafe(self, event: Any) -> None:
         """Publish from a non-asyncio thread (e.g. an RTMS SDK poll thread)."""
@@ -67,7 +86,7 @@ class EventBus:
         its first scheduling slot — i.e. the opening moments of a meeting.
         Callers that must not miss events subscribe eagerly with this.
         """
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=self._maxsize)
         self._queues.append(queue)
         return queue
 

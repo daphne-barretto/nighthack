@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     zm_rtms_client: str = Field(default="", alias="ZM_RTMS_CLIENT")
     zm_rtms_secret: str = Field(default="", alias="ZM_RTMS_SECRET")
     zm_rtms_webhook_secret: str = Field(default="", alias="ZM_RTMS_WEBHOOK_SECRET")
+    # Zoom issues one Secret Token per Marketplace app, and a full deployment
+    # needs two (the Zoom App with RTMS, and a chatbot for Team Chat). Without a
+    # second secret every webhook from the chatbot app 401s.
+    teamchat_webhook_secret: str = Field(default="", alias="ZOOM_TEAMCHAT_WEBHOOK_SECRET")
 
     # --- Zoom OAuth (Team Chat write path) -------------------------------------
     zoom_account_id: str = Field(default="", alias="ZOOM_ACCOUNT_ID")
@@ -122,6 +126,10 @@ class Settings(BaseSettings):
     bus_queue_size: int = Field(default=512, alias="ATRIUM_BUS_QUEUE_SIZE")
 
     max_artifact_bytes: int = Field(default=20 * 1024 * 1024, alias="ATRIUM_MAX_ARTIFACT_BYTES")
+    # How long a file must stop changing before it is published. Matplotlib
+    # writes a PNG incrementally, so publishing on first sight delivers a
+    # truncated image — but every millisecond here is delay the meeting sees.
+    artifact_settle_seconds: float = Field(default=0.35, alias="ATRIUM_ARTIFACT_SETTLE")
     deskshare_buffer: int = Field(default=4, alias="ATRIUM_DESKSHARE_BUFFER")
 
     # --- Safety ----------------------------------------------------------------

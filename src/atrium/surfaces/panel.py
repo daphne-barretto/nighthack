@@ -1,14 +1,29 @@
-"""WebSocket hub + PanelSurface for the Zoom App in-meeting panel.
+"""The Zoom App panel: WebSocket hub plus the Surface that writes to it.
 
-The panel is the ONLY way to post live into a running Zoom meeting.
-Zoom's REST API cannot write to in-meeting chat — only a Zoom App panel
-running inside the Zoom desktop client can call ``zoomSdk.sendMessageToChat``.
+The panel matters more than it looks. Zoom's REST API cannot write into a live
+meeting's chat — only a Zoom App running inside the desktop client can, via
+``zoomSdk.sendMessageToChat``. So every result that lands in the meeting while
+the meeting is still happening goes through here.
+
+That creates two problems this module exists to solve, both of which were live
+bugs:
+
+**Fan-out.** Broadcast reaches every participant who has the panel open. If each
+one posts to chat, a single result appears once per open panel. So the hub
+elects exactly one **leader** per space and tells the others to render only.
+
+**Catch-up.** A panel that reconnects gets replayed the recent buffer so it does
+not show an empty screen mid-meeting. Replaying a ``result`` verbatim used to
+re-post it to the meeting, meaning one dropped WebSocket spammed the whole
+backlog into the call. Replayed frames are now tagged ``replay: true`` and the
+client renders them without posting.
 """
 
 from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -18,177 +33,258 @@ from .base import Surface
 
 log = logging.getLogger(__name__)
 
-REPLAY_BUFFER_SIZE = 50
+REPLAY_BUFFER_SIZE = 60
+
+# Frames that only describe *current* state are pointless to replay — the next
+# real update supersedes them, and a stale "working" line is worse than nothing.
+_NOT_REPLAYED = frozenset({"role", "status", "countdown", "task.activity", "heard"})
 
 type ActionCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
 class PanelHub:
-    """Manages connected panel WebSockets keyed by *space_id*.
-
-    A single meeting can have multiple participants with the panel open;
-    every message is broadcast to all of them.
-
-    A bounded replay buffer (last ``REPLAY_BUFFER_SIZE`` messages per space)
-    lets a panel that connects mid-meeting immediately catch up rather than
-    showing an empty screen.
-    """
+    """Tracks panel sockets per space, elects a leader, and broadcasts."""
 
     def __init__(self) -> None:
-        self._sockets: dict[str, set[Any]] = {}
+        # Ordered so leadership is deterministic: the longest-connected socket
+        # leads, and promotion on disconnect is unambiguous.
+        self._sockets: dict[str, list[Any]] = {}
         self._replay: dict[str, collections.deque[dict[str, Any]]] = {}
-        self._pending: dict[str, asyncio.Future[Any]] = {}
-        # Wire these up from the orchestrator to stay decoupled here.
         self.on_action: ActionCallback | None = None
-        self.on_reply: ActionCallback | None = None
+        self.on_ask: ActionCallback | None = None
 
     # ── Registration ─────────────────────────────────────────────────────────
 
     async def register(self, space_id: str, ws: Any) -> None:
-        """Add *ws* to *space_id* and immediately replay buffered messages."""
-        self._sockets.setdefault(space_id, set()).add(ws)
+        sockets = self._sockets.setdefault(space_id, [])
+        if ws not in sockets:
+            sockets.append(ws)
         await self._replay_to(space_id, ws)
+        await self._publish_roles(space_id)
 
-    def unregister(self, space_id: str, ws: Any) -> None:
-        """Remove *ws* from *space_id*; clean up empty sets."""
+    async def unregister(self, space_id: str, ws: Any) -> None:
         sockets = self._sockets.get(space_id)
-        if sockets:
-            sockets.discard(ws)
-            if not sockets:
-                del self._sockets[space_id]
+        if not sockets:
+            return
+        with contextlib.suppress(ValueError):
+            sockets.remove(ws)
+        if not sockets:
+            del self._sockets[space_id]
+            return
+        # Someone else has to take over posting to chat.
+        await self._publish_roles(space_id)
+
+    def leader(self, space_id: str) -> Any | None:
+        sockets = self._sockets.get(space_id)
+        return sockets[0] if sockets else None
+
+    def panel_count(self, space_id: str) -> int:
+        return len(self._sockets.get(space_id, ()))
+
+    def has_panel(self, space_id: str) -> bool:
+        return bool(self._sockets.get(space_id))
+
+    async def _publish_roles(self, space_id: str) -> None:
+        sockets = list(self._sockets.get(space_id, ()))
+        for index, ws in enumerate(sockets):
+            await self._send(space_id, ws, {"type": "role", "leader": index == 0})
 
     async def _replay_to(self, space_id: str, ws: Any) -> None:
-        buf = self._replay.get(space_id)
-        if not buf:
-            return
-        for msg in list(buf):
-            try:
-                await ws.send_str(json.dumps(msg))
-            except Exception:
-                log.debug("replay failed to %r – removing", ws)
-                self.unregister(space_id, ws)
-                return
+        for message in list(self._replay.get(space_id, ())):
+            await self._send(space_id, ws, {**message, "replay": True})
 
     # ── Broadcast ────────────────────────────────────────────────────────────
 
     async def broadcast(self, space_id: str, message: dict[str, Any]) -> None:
-        """JSON-send *message* to every socket for *space_id*.
+        """Send to every socket for *space_id*. Never raises."""
+        if message.get("type") not in _NOT_REPLAYED:
+            buf = self._replay.setdefault(
+                space_id, collections.deque(maxlen=REPLAY_BUFFER_SIZE)
+            )
+            buf.append(message)
 
-        Failed sockets are unregistered and do not interrupt delivery to the
-        remaining healthy sockets.  Never raises.
-        """
-        buf = self._replay.setdefault(space_id, collections.deque(maxlen=REPLAY_BUFFER_SIZE))
-        buf.append(message)
+        dead: list[Any] = []
+        for ws in list(self._sockets.get(space_id, ())):
+            if not await self._send(space_id, ws, message, quiet=True):
+                dead.append(ws)
+        for ws in dead:
+            await self.unregister(space_id, ws)
 
-        payload = json.dumps(message)
-        failed: list[Any] = []
-        for ws in list(self._sockets.get(space_id, set())):
-            try:
-                await ws.send_str(payload)
-            except Exception:
-                log.debug("broadcast send failed to %r – will unregister", ws)
-                failed.append(ws)
-        for ws in failed:
-            self.unregister(space_id, ws)
-
-    # ── Pending-action futures ────────────────────────────────────────────────
-
-    def expect(self, request_id: str) -> asyncio.Future[Any]:
-        """Return a Future that resolves when the panel sends a decision."""
-        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = fut
-        return fut
-
-    def resolve(self, request_id: str, value: Any) -> bool:
-        """Set the result on a pending Future.  Returns True if it was found."""
-        fut = self._pending.get(request_id)
-        if fut is None or fut.done():
-            return False
-        fut.set_result(value)
-        return True
-
-    async def wait_for(self, request_id: str, timeout: float) -> Any | None:
-        """Await a panel decision up to *timeout* seconds; None on timeout.
-
-        Uses :func:`asyncio.shield` so the underlying Future is never
-        cancelled if the timeout fires — another caller could still resolve it.
-        Cleans up ``_pending`` in the finally block regardless of outcome.
-        """
-        if request_id not in self._pending:
-            self._pending[request_id] = asyncio.get_running_loop().create_future()
-        fut = self._pending[request_id]
+    async def _send(
+        self, space_id: str, ws: Any, message: dict[str, Any], *, quiet: bool = False
+    ) -> bool:
         try:
-            return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
-        except TimeoutError:
-            return None
-        finally:
-            self._pending.pop(request_id, None)
+            await ws.send_str(json.dumps(message))
+            return True
+        except Exception:
+            if not quiet:
+                log.debug("panel send failed for %s", space_id)
+            return False
 
-    # ── Inbound message handling ──────────────────────────────────────────────
+    def forget(self, space_id: str) -> None:
+        """Drop buffered history — called when a meeting ends."""
+        self._replay.pop(space_id, None)
+
+    # ── Inbound ──────────────────────────────────────────────────────────────
 
     async def handle_client_message(self, space_id: str, data: dict[str, Any]) -> None:
-        """Dispatch a message received from a panel WebSocket client."""
-        msg_type = data.get("type")
+        kind = data.get("type")
 
-        if msg_type == "hello":
+        if kind == "hello":
             log.info(
-                "panel hello space=%s uuid=%s user=%s",
+                "panel hello space=%s user=%s zoom=%s parent=%s",
                 space_id,
-                data.get("meetingUuid"),
                 data.get("userName"),
+                data.get("zoom"),
+                data.get("parentUuid"),
             )
-
-        elif msg_type == "action":
-            action = data.get("action")
-            request_id = data.get("requestId")
-            task_id = data.get("taskId")
-            value = data.get("value", action)
-
-            if request_id:
-                self.resolve(
-                    request_id,
-                    {"action": action, "value": value, "taskId": task_id},
+        elif kind == "ask" and self.on_ask:
+            try:
+                await self.on_ask(space_id, data)
+            except Exception:
+                log.exception("panel ask handler raised")
+        elif kind == "action" and self.on_action:
+            try:
+                await self.on_action(space_id, data)
+            except Exception:
+                log.exception("panel action handler raised")
+        elif kind == "chat.ack":
+            if not data.get("ok"):
+                log.warning(
+                    "panel could not post to meeting chat (%s): %s",
+                    space_id,
+                    data.get("error"),
                 )
-
-            if self.on_action:
-                try:
-                    await self.on_action(space_id, data)
-                except Exception:
-                    log.exception("on_action callback raised")
-
-        elif msg_type == "reply":
-            if self.on_reply:
-                try:
-                    await self.on_reply(space_id, data)
-                except Exception:
-                    log.exception("on_reply callback raised")
-
-        elif msg_type == "chat_sent":
-            log.debug("panel chat confirmed space=%s task=%s", space_id, data.get("taskId"))
-
         else:
-            log.debug("unknown panel msg type=%r space=%s", msg_type, space_id)
+            log.debug("unhandled panel message type=%r", kind)
 
 
 class PanelSurface(Surface):
-    """Surface implementation that delivers typed JSON to the Zoom App panel.
-
-    Every method must never raise — exceptions are logged and swallowed so
-    a broken panel cannot crash the orchestrator.
-    """
+    """Delivers typed JSON frames to the panel. Never raises."""
 
     def __init__(self, hub: PanelHub) -> None:
         self._hub = hub
 
-    # ── Surface interface ─────────────────────────────────────────────────────
+    async def _emit(self, space_id: str, message: dict[str, Any]) -> None:
+        try:
+            await self._hub.broadcast(space_id, message)
+        except Exception:
+            log.exception("panel emit failed (%s)", message.get("type"))
+
+    # ── Live state ───────────────────────────────────────────────────────────
+
+    async def status(
+        self,
+        space_id: str,
+        *,
+        phase: str,
+        detail: str = "",
+        heard: int = 0,
+        running: int = 0,
+    ) -> None:
+        await self._emit(
+            space_id,
+            {
+                "type": "status",
+                "phase": phase,
+                "detail": detail,
+                "heard": heard,
+                "running": running,
+            },
+        )
+
+    async def heard(self, space_id: str, *, speaker: str, text: str) -> None:
+        await self._emit(space_id, {"type": "heard", "speaker": speaker, "text": text})
+
+    async def notice(self, space_id: str, text: str, level: str = "warn") -> None:
+        await self._emit(space_id, {"type": "notice", "text": text, "level": level})
+
+    # ── Answers & tasks ──────────────────────────────────────────────────────
+
+    async def answer(
+        self,
+        space_id: str,
+        *,
+        answer_id: str,
+        question: str,
+        text: str,
+        post_to_chat: bool = True,
+    ) -> None:
+        await self._emit(
+            space_id,
+            {
+                "type": "answer",
+                "id": answer_id,
+                "question": question,
+                "text": text,
+                "postToChat": post_to_chat,
+            },
+        )
+
+    async def task_started(
+        self, space_id: str, *, task_id: str, title: str, brief: str, mode: str = ""
+    ) -> None:
+        await self._emit(
+            space_id,
+            {"type": "task", "id": task_id, "title": title, "brief": brief, "mode": mode},
+        )
+
+    async def task_activity(
+        self, space_id: str, *, task_id: str, tool: str, detail: str, ok: bool = True
+    ) -> None:
+        await self._emit(
+            space_id,
+            {
+                "type": "task.activity",
+                "id": task_id,
+                "tool": tool,
+                "detail": detail,
+                "ok": ok,
+            },
+        )
+
+    async def task_done(
+        self,
+        space_id: str,
+        *,
+        task_id: str,
+        status: str,
+        summary: str,
+        chat_message: str = "",
+        post_to_chat: bool = True,
+    ) -> None:
+        await self._emit(
+            space_id,
+            {
+                "type": "task.done",
+                "id": task_id,
+                "status": status,
+                "summary": summary,
+                "chatMessage": chat_message,
+                "postToChat": post_to_chat and bool(chat_message),
+            },
+        )
+
+    async def suggestion(
+        self, space_id: str, *, suggestion_id: str, title: str, brief: str, signals: list[str]
+    ) -> None:
+        await self._emit(
+            space_id,
+            {
+                "type": "suggestion",
+                "id": suggestion_id,
+                "title": title,
+                "brief": brief,
+                "signals": signals,
+            },
+        )
+
+    # ── Surface interface ────────────────────────────────────────────────────
 
     async def post_text(
         self, space_id: str, text: str, thread_id: str | None = None
     ) -> str | None:
-        try:
-            await self._hub.broadcast(space_id, {"type": "log", "text": text})
-        except Exception:
-            log.exception("PanelSurface.post_text failed")
+        await self._emit(space_id, {"type": "notice", "text": text, "level": "info"})
         return None
 
     async def post_proposal(
@@ -201,20 +297,17 @@ class PanelSurface(Surface):
         evidence: list[str],
         seconds: int,
     ) -> str | None:
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {
-                    "type": "proposal",
-                    "taskId": task_id,
-                    "title": title,
-                    "brief": brief,
-                    "evidence": evidence,
-                    "seconds": seconds,
-                },
-            )
-        except Exception:
-            log.exception("PanelSurface.post_proposal failed")
+        await self._emit(
+            space_id,
+            {
+                "type": "proposal",
+                "id": task_id,
+                "title": title,
+                "brief": brief,
+                "evidence": evidence,
+                "seconds": seconds,
+            },
+        )
         return task_id
 
     async def update_proposal_countdown(
@@ -226,13 +319,9 @@ class PanelSurface(Surface):
         title: str,
         seconds_left: int,
     ) -> None:
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {"type": "countdown", "taskId": task_id, "secondsLeft": seconds_left},
-            )
-        except Exception:
-            log.exception("PanelSurface.update_proposal_countdown failed")
+        await self._emit(
+            space_id, {"type": "countdown", "id": task_id, "secondsLeft": seconds_left}
+        )
 
     async def post_question(
         self,
@@ -242,14 +331,18 @@ class PanelSurface(Surface):
         question: str,
         choices: list[str],
         thread_id: str | None = None,
+        request_id: str = "",
     ) -> str | None:
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {"type": "question", "taskId": task_id, "question": question, "choices": choices},
-            )
-        except Exception:
-            log.exception("PanelSurface.post_question failed")
+        await self._emit(
+            space_id,
+            {
+                "type": "question",
+                "id": task_id,
+                "requestId": request_id or task_id,
+                "question": question,
+                "choices": choices,
+            },
+        )
         return task_id
 
     async def post_approval(
@@ -262,19 +355,16 @@ class PanelSurface(Surface):
         detail: str,
         thread_id: str | None = None,
     ) -> str | None:
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {
-                    "type": "approval",
-                    "taskId": task_id,
-                    "requestId": request_id,
-                    "summary": summary,
-                    "detail": detail,
-                },
-            )
-        except Exception:
-            log.exception("PanelSurface.post_approval failed")
+        await self._emit(
+            space_id,
+            {
+                "type": "question",
+                "id": task_id,
+                "requestId": request_id,
+                "question": f"{summary}\n{detail}".strip(),
+                "choices": ["Approve", "Deny"],
+            },
+        )
         return request_id
 
     async def post_artifact(
@@ -289,20 +379,17 @@ class PanelSurface(Surface):
         local_path: str | None = None,
         thread_id: str | None = None,
     ) -> None:
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {
-                    "type": "artifact",
-                    "taskId": task_id,
-                    "filename": filename,
-                    "url": url,
-                    "caption": caption,
-                    "isImage": is_image,
-                },
-            )
-        except Exception:
-            log.exception("PanelSurface.post_artifact failed")
+        await self._emit(
+            space_id,
+            {
+                "type": "artifact",
+                "taskId": task_id,
+                "filename": filename,
+                "url": url,
+                "caption": caption,
+                "isImage": is_image,
+            },
+        )
 
     async def post_result(
         self,
@@ -315,88 +402,31 @@ class PanelSurface(Surface):
         thread_id: str | None = None,
         post_to_chat: bool = True,
     ) -> None:
-        # Concise chat message: the summary (what the agent actually produced) plus the
-        # first artifact URL. The title already carries a status icon — don't add more.
-        # The frontend calls zoomSdk.sendMessageToChat() with this.
-        first_url = artifact_urls[0] if artifact_urls else ""
-        chat_message = summary.strip() or title
-        if first_url:
-            chat_message += f"\n{first_url}"
-
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {
-                    "type": "result",
-                    "taskId": task_id,
-                    "title": title,
-                    "summary": summary,
-                    "artifactUrls": artifact_urls,
-                    "postToChat": post_to_chat,
-                    "chatMessage": chat_message,
-                },
-            )
-        except Exception:
-            log.exception("PanelSurface.post_result failed")
+        chat = summary.strip() or title
+        if artifact_urls:
+            chat = f"{chat}\n{artifact_urls[0]}"
+        await self.task_done(
+            space_id,
+            task_id=task_id,
+            status="completed",
+            summary=summary or title,
+            chat_message=chat,
+            post_to_chat=post_to_chat,
+        )
 
     async def send_chat_message(self, space_id: str, message: str) -> None:
-        """Post *message* verbatim into the live meeting chat via the panel."""
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {"type": "chat", "message": message},
-            )
-        except Exception:
-            log.exception("PanelSurface.send_chat_message failed")
-
-    async def post_agent_progress(
-        self,
-        space_id: str,
-        *,
-        task_id: str,
-        tool_name: str,
-        detail: str,
-    ) -> None:
-        """Live tool-activity feed line shown while the agent is running."""
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {"type": "progress", "taskId": task_id, "toolName": tool_name, "detail": detail},
-            )
-        except Exception:
-            log.exception("PanelSurface.post_agent_progress failed")
-
-    async def notify_pipeline(
-        self,
-        space_id: str,
-        *,
-        phase: str,
-        heard_count: int = 0,
-        speaker: str = "",
-        text: str = "",
-        detail: str = "",
-        running: int = 0,
-    ) -> None:
-        """Live verification strip: listening / detecting / running."""
-        try:
-            await self._hub.broadcast(
-                space_id,
-                {
-                    "type": "pipeline",
-                    "phase": phase,
-                    "heardCount": heard_count,
-                    "speaker": speaker,
-                    "text": text,
-                    "detail": detail,
-                    "running": running,
-                },
-            )
-        except Exception:
-            log.exception("PanelSurface.notify_pipeline failed")
+        """Ask the leader panel to post *message* verbatim into meeting chat."""
+        await self._emit(
+            space_id,
+            {"type": "chat", "id": f"chat-{abs(hash(message)) % 10**10}", "message": message},
+        )
 
     async def create_thread(self, space_id: str, root_message_id: str) -> str | None:
-        # The panel has no native thread concept; taskId serves that role.
         return None
 
     async def close(self) -> None:
-        pass
+        return None
+
+
+async def _noop() -> None:  # pragma: no cover - kept for symmetry in tests
+    await asyncio.sleep(0)

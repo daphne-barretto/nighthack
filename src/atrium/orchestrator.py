@@ -1,13 +1,27 @@
 """Wires the conversation to the agents.
 
-This is the module that makes the whole thing feel like a teammate rather than a chatbot:
+This is where the policy lives. Everything upstream is normalized into
+``ConversationEvent``; everything downstream is a backend call or a panel frame.
+In between, this module decides what a sentence *is* and how much machinery it
+deserves.
 
-    utterance → detection → proposal (+ veto countdown) → agent → artifact → back into Zoom
+The central change from the original design is that there is no longer one path.
+There are four, and they differ by roughly an order of magnitude in cost:
 
-Everything upstream is normalized into ``ConversationEvent`` and everything downstream goes
-out through ``Surface``, so this file is where the actual *policy* lives: how long humans get
-to object, how many agents may run at once, whose question a human's reply answers, and where
-results land.
+    ignored ......... free       most of a meeting
+    echo ............ ~50 ms     "post 'standup at 10' in the chat"
+    answer .......... ~1.5 s     "what's 12% of 4800?"
+    deliverable ..... ~10-40 s   "plot those three numbers"
+
+Choosing among them happens in :mod:`atrium.detect.triage`, locally, before any
+model is involved. That is what makes a spoken question feel answered instead of
+dispatched.
+
+The second change is about trust. A request **addressed** to Atrium by name is
+unambiguous, so it runs immediately with no veto window. A request merely
+**overheard** is a guess, so it either counts down in public first or — below the
+autorun bar — waits as a suggestion nobody has to act on. Getting this wrong in
+either direction is what makes the product feel either useless or unsafe.
 """
 
 from __future__ import annotations
@@ -22,47 +36,53 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .agent.runner import AgentRunner, TaskBridge
+from .agent.artifacts import ArtifactHarvester
+from .agent.backends.base import AgentBackend, EventKind
+from .agent.guard import Guard
 from .bus import EventBus
 from .detect.detector import ActionItemDetector
+from .detect.triage import Intent, Mode, Triage, triage
 from .models import (
     ActionItem,
     Artifact,
     ConversationEvent,
     DeskshareFrame,
-    EventKind,
+    EventKind as ConvKind,
     Source,
     Space,
     Task,
     TaskStatus,
     now_ms,
 )
+from .respond import Responder
 from .settings import Settings, get_settings
 from .store import Store
 from .surfaces.base import Surface
+from .surfaces.panel import PanelSurface
 
 log = logging.getLogger(__name__)
 
-
-@dataclass
-class _Pending:
-    """A question or approval waiting on a human."""
-
-    request_id: str
-    task_id: str
-    space_id: str
-    kind: str
-    future: asyncio.Future
+# How long a completed task's chat text is remembered so Zoom echoing it back
+# does not read as a fresh human request.
+_ECHO_MEMORY = 40
 
 
 @dataclass
-class _TaskState:
-    task: Task
-    messages: list[str] = field(default_factory=list)
-    veto: asyncio.Event = field(default_factory=asyncio.Event)
-    # True once the agent posted directly into the meeting chat; the final result
-    # card then skips its own chat echo so the chat isn't spammed twice.
-    chat_posted: bool = False
+class _SpaceState:
+    """Everything Atrium knows about one conversation."""
+
+    heard: int = 0
+    running: dict[str, asyncio.Task] = field(default_factory=dict)
+    pending_questions: dict[str, asyncio.Future] = field(default_factory=dict)
+    queued: collections.deque[tuple[str, Mode]] = field(default_factory=collections.deque)
+    suggestions: dict[str, ActionItem] = field(default_factory=dict)
+    proposals: dict[str, asyncio.Event] = field(default_factory=dict)
+    frames: collections.deque[bytes] = field(default_factory=lambda: collections.deque(maxlen=4))
+    # Text Atrium itself put into the conversation. Zoom feeds the bot's own
+    # chat back through RTMS; without this the system answers itself forever.
+    said: collections.deque[str] = field(
+        default_factory=lambda: collections.deque(maxlen=_ECHO_MEMORY)
+    )
 
 
 class Orchestrator:
@@ -70,49 +90,37 @@ class Orchestrator:
         self,
         bus: EventBus,
         store: Store,
-        surface: Surface,
+        panel: PanelSurface,
+        backend: AgentBackend,
         *,
+        chat: Surface | None = None,
         settings: Settings | None = None,
-        runner: AgentRunner | None = None,
         detector: ActionItemDetector | None = None,
+        responder: Responder | None = None,
     ) -> None:
         self._bus = bus
         self._store = store
-        self._surface = surface
+        self._panel = panel
+        self._backend = backend
+        self._chat = chat
         self._settings = settings or get_settings()
-        self._runner = runner or AgentRunner(store, self._settings)
         self._detector = detector or ActionItemDetector(store, settings=self._settings)
-        self._detector._on_detected = self._on_detected_items
-        self._tasks: dict[str, _TaskState] = {}
-        self._pending: dict[str, _Pending] = {}
-        self._workers: set[asyncio.Task] = set()
-        self._frames: dict[str, list[bytes]] = {}
-        self._queued: dict[str, list[ActionItem]] = {}
-        self._heard_counts: dict[str, int] = {}
-        # Texts Atrium itself posted into the conversation recently. Zoom feeds the
-        # bot's own chat messages back through RTMS; without this they'd be treated
-        # as fresh human requests and re-trigger the same work forever.
-        self._agent_posts: dict[str, collections.deque[str]] = {}
+        self._detector._on_detected = self._on_ambient_items
+        self._responder = responder or Responder(backend, store, self._settings)
 
-    # -- lifecycle ----------------------------------------------------------
+        self._spaces: dict[str, _SpaceState] = {}
+        self._workers: set[asyncio.Task] = set()
+        self._rtms_streams = 0
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
 
     async def start(self) -> None:
-        # Subscribe before returning: if we let the consumer task subscribe when
-        # it first runs, everything published between start() and that first
-        # scheduling slot is lost.
+        # Subscribe before returning: anything published between start() and the
+        # consumer task's first scheduling slot would otherwise be lost, which in
+        # practice means the opening moments of a meeting.
         queue = self._bus.subscribe()
-        self._spawn(self._consume_events(queue), name="orchestrator-consume")
-        log.info("orchestrator started")
-
-    async def _on_detected_items(self, items: list[ActionItem]) -> None:
-        """Quiet-timer path: detection finished after a pause in speech."""
-        for item in items:
-            await self._notify_pipeline(
-                item.space_id,
-                phase="proposing",
-                detail=item.title,
-            )
-            self._spawn(self._propose(item), name=f"propose-{item.id}")
+        self._spawn(self._consume(queue), name="orchestrator-consume")
+        log.info("orchestrator started (backend=%s)", self._backend.name)
 
     async def stop(self) -> None:
         for worker in list(self._workers):
@@ -121,16 +129,57 @@ class Orchestrator:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await worker
         self._workers.clear()
-        for pending in self._pending.values():
-            if not pending.future.done():
-                pending.future.cancel()
-        self._pending.clear()
-        await self._runner.close()
+        for state in self._spaces.values():
+            for future in state.pending_questions.values():
+                if not future.done():
+                    future.cancel()
+        self._spaces.clear()
         await self._detector.close()
 
-    # -- ingest -------------------------------------------------------------
+    def _state(self, space_id: str) -> _SpaceState:
+        return self._spaces.setdefault(space_id, _SpaceState())
 
-    async def _consume_events(self, queue: asyncio.Queue) -> None:
+    def _spawn(self, coro, *, name: str) -> asyncio.Task:
+        handle = asyncio.create_task(coro, name=name)
+        self._workers.add(handle)
+        handle.add_done_callback(self._workers.discard)
+        return handle
+
+    # ── diagnostics (surfaced by /healthz) ───────────────────────────────────
+
+    async def backend_health(self) -> dict[str, Any]:
+        health = await self._backend.health()
+        return {"name": health.name, "ok": health.ok, "detail": health.detail}
+
+    def rtms_stream_count(self) -> int:
+        return self._rtms_streams
+
+    def note_rtms_streams(self, count: int) -> None:
+        self._rtms_streams = count
+
+    def space_report(self) -> dict[str, Any]:
+        return {
+            space_id: {
+                "heard": state.heard,
+                "running": len(state.running),
+                "queued": len(state.queued),
+                "suggestions": len(state.suggestions),
+            }
+            for space_id, state in self._spaces.items()
+        }
+
+    async def on_panel_connected(self, space_id: str) -> None:
+        state = self._state(space_id)
+        await self._panel.status(
+            space_id,
+            phase="listening",
+            heard=state.heard,
+            running=len(state.running),
+        )
+
+    # ── ingest ───────────────────────────────────────────────────────────────
+
+    async def _consume(self, queue: asyncio.Queue) -> None:
         async for event in self._bus.drain(queue):
             try:
                 await self.handle_event(event)
@@ -139,460 +188,530 @@ class Orchestrator:
 
     async def handle_event(self, event: Any) -> None:
         if isinstance(event, DeskshareFrame):
-            frames = self._frames.setdefault(event.space_id, [])
-            frames.append(event.data)
-            del frames[: -self._settings.deskshare_buffer]
+            self._state(event.space_id).frames.append(event.data)
         elif isinstance(event, ConversationEvent):
-            await self._handle_conversation_event(event)
+            await self._on_utterance(event)
 
-    def note_agent_post(self, space_id: str, text: str) -> None:
-        """Remember something Atrium posted so its echo is not re-ingested as a request."""
-        normalized = " ".join(text.split()).lower()
-        if not normalized:
+    async def _on_utterance(self, event: ConversationEvent) -> None:
+        if event.kind is ConvKind.SYSTEM:
             return
-        posts = self._agent_posts.setdefault(space_id, collections.deque(maxlen=30))
-        posts.append(normalized)
 
-    def _is_agent_echo(self, event: ConversationEvent) -> bool:
-        posts = self._agent_posts.get(event.space_id)
-        if not posts:
-            return False
-        text = " ".join(event.text.split()).lower()
-        return any(text == p or (len(p) > 8 and p in text) for p in posts)
-
-    async def _handle_conversation_event(self, event: ConversationEvent) -> None:
+        state = self._state(event.space_id)
         await self._store.upsert_space(Space(id=event.space_id, label=event.space_id))
         await self._store.add_event(event)
 
-        if event.kind is EventKind.SYSTEM:
+        if self._is_own_echo(state, event.text):
             return
 
-        # Atrium's own chat posts come back around through Zoom. Never treat them
-        # as new human speech — no feed mirror, no detection.
-        if self._is_agent_echo(event):
-            return
-
-        if event.is_substantive():
-            self._heard_counts[event.space_id] = self._heard_counts.get(event.space_id, 0) + 1
-            await self._notify_pipeline(
+        state.heard += 1
+        # Panel updates are decoration. Never let one block ingest — a slow
+        # socket used to stall the entire pipeline behind it.
+        self._detach(self._panel.heard(event.space_id, speaker=event.speaker, text=event.text))
+        self._detach(
+            self._panel.status(
                 event.space_id,
                 phase="listening",
-                speaker=event.speaker,
-                text=event.text,
+                heard=state.heard,
+                running=len(state.running),
             )
-            # Also mirror into the feed so it's obvious in Zoom without hunting
-            # the status strip.
-            with contextlib.suppress(Exception):
-                await self._surface.post_text(
-                    event.space_id,
-                    f"👂 {event.speaker}: {event.text}",
-                )
-
-        # A human replying while an agent is blocked is answering that agent, not
-        # starting a new topic. Route it before it ever reaches detection.
-        if (pending := self._reply_target(event)) and self._deliver_reply(pending, event):
-            return
-
-        await self._notify_pipeline(event.space_id, phase="detecting", detail="Scanning for work…")
-        items = await self._detector.offer(event)
-        if not items:
-            await self._notify_pipeline(event.space_id, phase="listening", detail="Listening")
-            return
-        for item in items:
-            self._spawn(self._propose(item), name=f"propose-{item.id}")
-
-    async def _notify_pipeline(
-        self,
-        space_id: str,
-        *,
-        phase: str,
-        speaker: str = "",
-        text: str = "",
-        detail: str = "",
-    ) -> None:
-        notify = getattr(self._surface, "notify_pipeline", None)
-        if notify is None:
-            return
-        running = sum(
-            1
-            for s in self._tasks.values()
-            if s.task.space_id == space_id and s.task.status is TaskStatus.RUNNING
         )
-        with contextlib.suppress(Exception):
-            await notify(
-                space_id,
-                phase=phase,
-                heard_count=self._heard_counts.get(space_id, 0),
-                speaker=speaker,
-                text=text,
-                detail=detail,
-                running=running,
-            )
 
-    def _reply_target(self, event: ConversationEvent) -> _Pending | None:
-        """Humans don't quote message ids, they just talk.
+        # A human replying while Atrium is blocked on a question is answering
+        # that question, not starting a new topic.
+        if self._deliver_reply(state, event.text):
+            return
 
-        So a reply in a space where exactly one agent is blocked belongs to that agent.
-        With two or more waiting we cannot tell, and guessing wrong is worse than letting
-        the timeout fire.
-        """
-        if not event.text.strip():
-            return None
-        candidates = [
-            p
-            for p in self._pending.values()
-            if not p.future.done() and p.space_id == event.space_id
-        ]
-        return candidates[0] if len(candidates) == 1 else None
+        verdict = triage(
+            event.text,
+            wake_words=self._settings.wake_words,
+            ambient=self._settings.ambient,
+        )
 
-    def _deliver_reply(self, pending: _Pending, event: ConversationEvent) -> bool:
-        text = event.text.strip()
-        if pending.kind == "approval":
-            decision = _reads_as_yes(text)
-            if decision is None:
-                return False
-            return self.resolve(pending.request_id, decision)
-        return self.resolve(pending.request_id, text)
-
-    # -- proposal & veto ----------------------------------------------------
-
-    async def _propose(self, item: ActionItem) -> None:
-        active = await self._store.active_task_count(item.space_id)
-        if active >= self._settings.max_concurrent_tasks:
-            # Never drop a request. In a busy meeting several asks land at once,
-            # and silently discarding the later ones is the worst possible
-            # behaviour — the humans have no idea it was ignored.
-            queue = self._queued.setdefault(item.space_id, [])
-            if any(q.dedupe_key() == item.dedupe_key() for q in queue):
-                return
-            queue.append(item)
-            log.info(
-                "at concurrency cap for %s; queued %r (%d waiting)",
-                item.space_id,
-                item.title,
-                len(queue),
-            )
-            await self._surface.post_text(
-                item.space_id, f"⏳ Queued: {item.title} (agent busy)", None
+        if verdict.intent is Intent.DIRECT:
+            log.info("addressed: %r (%s)", verdict.request[:80], verdict.mode)
+            self._spawn(
+                self._handle_request(event.space_id, verdict, requester=event.speaker),
+                name=f"direct-{now_ms()}",
             )
             return
 
-        await self._start_proposal(item)
+        if verdict.intent is Intent.CANDIDATE and verdict.score >= self._settings.min_ambient_score:
+            # Overheard and plausible — hand to the extractor, which debounces on
+            # silence. Nothing happens until people stop talking.
+            await self._detector.offer(event)
+
+    def _detach(self, coro) -> None:
+        """Fire-and-forget a decorative coroutine, swallowing its failure."""
+
+        async def _run() -> None:
+            with contextlib.suppress(Exception):
+                await coro
+
+        self._spawn(_run(), name="panel-emit")
+
+    # ── echo suppression ─────────────────────────────────────────────────────
+
+    def note_said(self, space_id: str, text: str) -> None:
+        normalized = " ".join(str(text).split()).lower()
+        if normalized:
+            self._state(space_id).said.append(normalized)
+
+    def _is_own_echo(self, state: _SpaceState, text: str) -> bool:
+        normalized = " ".join(text.split()).lower()
+        if not normalized:
+            return False
+        return any(
+            normalized == said or (len(said) > 12 and said in normalized)
+            for said in state.said
+        )
+
+    # ── request handling ─────────────────────────────────────────────────────
+
+    async def handle_panel_ask(self, space_id: str, data: dict[str, Any]) -> None:
+        """A human typed a request into the panel — always treated as addressed."""
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return
+        # Record it as conversation so later questions can reference it.
+        await self._store.add_event(
+            ConversationEvent(
+                space_id=space_id,
+                source=Source.MEETING_CHAT,
+                kind=ConvKind.MESSAGE,
+                speaker=str(data.get("userName") or "panel"),
+                text=text,
+            )
+        )
+        verdict = triage(f"atrium {text}", wake_words=self._settings.wake_words)
+        if verdict.intent is not Intent.DIRECT:  # pragma: no cover - defensive
+            verdict = Triage(Intent.DIRECT, mode=Mode.ANSWER, request=text, score=1.0)
+        await self._handle_request(space_id, verdict, requester="panel")
+
+    async def _handle_request(
+        self, space_id: str, verdict: Triage, *, requester: str
+    ) -> None:
+        if verdict.mode is Mode.ECHO:
+            await self._do_echo(space_id, verdict.echo_text)
+        elif verdict.mode is Mode.ANSWER:
+            await self._do_answer(space_id, verdict.request, requester=requester)
+        else:
+            await self._do_task(space_id, verdict.request, title=_title_of(verdict.request))
+
+    async def _do_echo(self, space_id: str, text: str) -> None:
+        """Post a literal string. No model, no task, no artifacts."""
+        if not text:
+            return
+        log.info("echo: %r", text[:80])
+        self.note_said(space_id, text)
+        await self._panel.send_chat_message(space_id, text)
+        if self._chat is not None:
+            self._detach(self._chat.post_text(space_id, text))
+
+    async def _do_answer(self, space_id: str, request: str, *, requester: str) -> None:
+        state = self._state(space_id)
+        answer_id = f"ans_{now_ms()}"
+        started = time.perf_counter()
+        await self._panel.status(
+            space_id, phase="thinking", detail="Thinking…", heard=state.heard
+        )
+
+        result = await self._responder.answer(space_id, request)
+
+        if result.escalate:
+            log.info("answer escalated to the agent: %s", result.reason)
+            await self._do_task(space_id, request, title=_title_of(request))
+            return
+
+        elapsed = time.perf_counter() - started
+        log.info("answered in %.2fs: %r", elapsed, result.text[:80])
+        self.note_said(space_id, result.text)
+        await self._panel.answer(
+            space_id,
+            answer_id=answer_id,
+            question=request,
+            text=result.text,
+            post_to_chat=True,
+        )
+        if self._chat is not None:
+            self._detach(self._chat.post_text(space_id, result.text))
+        await self._panel.status(
+            space_id, phase="listening", heard=state.heard, running=len(state.running)
+        )
+
+    # ── the deliverable path ─────────────────────────────────────────────────
+
+    async def _do_task(self, space_id: str, brief: str, *, title: str) -> str | None:
+        state = self._state(space_id)
+        if len(state.running) >= self._settings.max_concurrent_tasks:
+            # Never silently drop a request: in a busy meeting several land at
+            # once and discarding the later ones is invisible to the humans.
+            state.queued.append((brief, Mode.DELIVERABLE))
+            await self._panel.notice(
+                space_id, f"Queued — {len(state.queued)} waiting for a free agent.", "info"
+            )
+            return None
+
+        task = Task(
+            space_id=space_id,
+            action_item_id="",
+            title=title,
+            brief=brief,
+            status=TaskStatus.RUNNING,
+        )
+        await self._store.save_task(task)
+        handle = self._spawn(self._run_task(task), name=f"task-{task.id}")
+        state.running[task.id] = handle
+        return task.id
+
+    async def _run_task(self, task: Task) -> None:
+        state = self._state(task.space_id)
+        await self._panel.task_started(
+            task.space_id, task_id=task.id, title=task.title, brief=task.brief
+        )
+        await self._panel.status(
+            task.space_id,
+            phase="working",
+            detail=task.title,
+            heard=state.heard,
+            running=len(state.running),
+        )
+
+        workspace = self._workspace_for(task)
+        harvester: ArtifactHarvester | None = None
+        guard: Guard | None = None
+        summary = ""
+        status = TaskStatus.COMPLETED
+
+        def dispatch(name: str, payload: dict) -> Any:
+            # The guard is bound to the workspace the backend actually chose,
+            # which is only known once the run has started.
+            if guard is None:
+                from .agent.backends.base import GuardDecision
+
+                return GuardDecision.yes()
+            return guard(name, payload)
+
+        try:
+            async for event in self._backend.run(
+                self._build_prompt(task, workspace),
+                workspace=workspace,
+                system=_agent_system(workspace),
+                guard=dispatch,
+                budget_seconds=float(self._settings.task_budget_seconds),
+            ):
+                if event.kind is EventKind.STARTED:
+                    workspace = Path(event.meta.get("workspace") or workspace)
+                    task.workspace = str(workspace)
+                    await self._store.save_task(task)
+                    guard = Guard(
+                        workspace=workspace,
+                        enforce=self._settings.enforce_guard,
+                        allow_risky=self._settings.allow_risky,
+                    )
+                    harvester = ArtifactHarvester(
+                        task.id,
+                        workspace,
+                        sink=lambda a: self._deliver_artifact(task, a),
+                        max_bytes=self._settings.max_artifact_bytes,
+                        settle_seconds=self._settings.artifact_settle_seconds,
+                    )
+                    harvester.start()
+
+                elif event.kind is EventKind.TOOL_START:
+                    await self._panel.task_activity(
+                        task.space_id, task_id=task.id, tool=event.tool, detail=event.detail
+                    )
+                elif event.kind is EventKind.TOOL_END and not event.ok:
+                    await self._panel.task_activity(
+                        task.space_id,
+                        task_id=task.id,
+                        tool=event.tool,
+                        detail=event.detail,
+                        ok=False,
+                    )
+                elif event.kind is EventKind.MESSAGE and event.text.strip():
+                    summary = event.text.strip()
+                elif event.kind is EventKind.RESULT:
+                    summary = event.text.strip() or summary
+                elif event.kind is EventKind.ERROR:
+                    status = TaskStatus.FAILED
+                    summary = event.text or "The agent failed."
+
+        except asyncio.CancelledError:
+            status = TaskStatus.STOPPED
+            summary = "Stopped."
+            raise
+        except Exception as exc:
+            log.exception("task %s failed", task.id)
+            status = TaskStatus.FAILED
+            summary = f"Failed: {exc}"
+        finally:
+            if harvester is not None:
+                with contextlib.suppress(Exception):
+                    await harvester.sweep()
+                await harvester.stop()
+            task.status = status
+            task.summary = summary
+            await self._store.save_task(task)
+            state.running.pop(task.id, None)
+
+            artifacts = await self._store.artifacts_for_task(task.id)
+            urls = [self._settings.artifact_url(task.id, a.filename) for a in artifacts]
+            chat_message = summary or task.title
+            if urls:
+                chat_message = f"{chat_message}\n{urls[0]}"
+            self.note_said(task.space_id, summary)
+            self.note_said(task.space_id, task.title)
+
+            with contextlib.suppress(Exception):
+                await self._panel.task_done(
+                    task.space_id,
+                    task_id=task.id,
+                    status=status.value,
+                    summary=summary,
+                    chat_message=chat_message,
+                    post_to_chat=status is TaskStatus.COMPLETED,
+                )
+            if self._chat is not None and status is TaskStatus.COMPLETED:
+                self._detach(
+                    self._chat.post_result(
+                        task.space_id,
+                        task_id=task.id,
+                        title=task.title,
+                        summary=summary,
+                        artifact_urls=urls,
+                    )
+                )
+            with contextlib.suppress(Exception):
+                await self._panel.status(
+                    task.space_id,
+                    phase="listening",
+                    heard=state.heard,
+                    running=len(state.running),
+                )
+            await self._drain_queue(task.space_id)
 
     async def _drain_queue(self, space_id: str) -> None:
-        """Promote queued items as capacity frees up."""
-        queue = self._queued.get(space_id)
-        if not queue:
-            return
-        active = await self._store.active_task_count(space_id)
-        while queue and active < self._settings.max_concurrent_tasks:
-            await self._start_proposal(queue.pop(0))
-            active += 1
+        state = self._state(space_id)
+        while state.queued and len(state.running) < self._settings.max_concurrent_tasks:
+            brief, _mode = state.queued.popleft()
+            await self._do_task(space_id, brief, title=_title_of(brief))
 
-    async def _start_proposal(self, item: ActionItem) -> None:
-        task = Task(
-            space_id=item.space_id,
-            action_item_id=item.id,
-            title=item.title,
-            brief=item.brief,
-            status=TaskStatus.PROPOSED,
+    def _workspace_for(self, task: Task) -> Path:
+        # Space ids are Zoom meeting UUIDs, which contain '/', '+' and '='. One
+        # space must map to exactly one directory, or artifact lookup breaks.
+        import re
+
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", task.space_id)[:64]
+        workspace = Path(self._settings.workspace_root) / safe / task.id
+        workspace.mkdir(parents=True, exist_ok=True)
+        return workspace
+
+    def _build_prompt(self, task: Task, workspace: Path) -> str:
+        return (
+            f"{task.brief}\n\n"
+            f"(This came from a live meeting. Your working directory is {workspace} — "
+            f"write every file there using a plain relative filename.)"
         )
-        state = _TaskState(task=task)
-        self._tasks[task.id] = state
-        await self._store.save_task(task)
 
-        seconds = self._settings.veto_seconds
-        message_id = await self._surface.post_proposal(
-            item.space_id,
+    async def _deliver_artifact(self, task: Task, artifact: Artifact) -> None:
+        if not await self._store.add_artifact(artifact):
+            return
+        await self._panel.post_artifact(
+            task.space_id,
             task_id=task.id,
+            filename=artifact.filename,
+            url=self._settings.artifact_url(task.id, artifact.filename),
+            caption=artifact.caption,
+            is_image=artifact.is_image,
+            local_path=artifact.path,
+        )
+        if self._chat is not None:
+            self._detach(
+                self._chat.post_artifact(
+                    task.space_id,
+                    task_id=task.id,
+                    filename=artifact.filename,
+                    url=self._settings.artifact_url(task.id, artifact.filename),
+                    caption=artifact.caption,
+                    is_image=artifact.is_image,
+                    local_path=artifact.path,
+                )
+            )
+        await self._store.mark_artifact_delivered(artifact.id)
+
+    # ── ambient path ─────────────────────────────────────────────────────────
+
+    async def _on_ambient_items(self, items: list[ActionItem]) -> None:
+        """The extractor found something nobody addressed to Atrium."""
+        for item in items:
+            state = self._state(item.space_id)
+            if item.confidence >= self._settings.autorun_confidence:
+                self._spawn(self._propose(item), name=f"propose-{item.id}")
+            else:
+                # Not confident enough to act unasked. Offer it instead — a
+                # suggestion nobody taps costs nothing, a wrong autorun does not.
+                state.suggestions[item.id] = item
+                await self._panel.suggestion(
+                    item.space_id,
+                    suggestion_id=item.id,
+                    title=item.title,
+                    brief=item.brief,
+                    signals=[f"{item.confidence:.0%} confident", item.requester],
+                )
+
+    async def _propose(self, item: ActionItem) -> None:
+        """Announce, count down in public, then run unless someone objects."""
+        state = self._state(item.space_id)
+        seconds = max(0, self._settings.veto_seconds)
+        veto = asyncio.Event()
+        state.proposals[item.id] = veto
+
+        await self._panel.post_proposal(
+            item.space_id,
+            task_id=item.id,
             title=item.title,
             brief=item.brief,
             evidence=item.evidence_quotes,
             seconds=seconds,
         )
-        await self._notify_pipeline(
-            item.space_id,
-            phase="proposing",
-            detail=item.title,
-        )
-        if message_id:
-            task.thread_id = await self._surface.create_thread(item.space_id, message_id)
 
-        # Zero veto = start immediately. Never enter the countdown wait loop.
-        if seconds > 0:
-            await self._run_countdown(state, message_id, seconds)
-
-        if state.veto.is_set():
-            task.status = TaskStatus.CANCELLED
-            await self._store.save_task(task)
-            await self._surface.post_text(
-                item.space_id, f"🛑 Cancelled: {item.title}", task.thread_id
-            )
-            await self._drain_queue(item.space_id)
-            return
-
-        # Use the possibly-edited brief.
-        await self._notify_pipeline(
-            state.task.space_id,
-            phase="running",
-            detail=state.task.title,
-        )
-        self._runner.spawn(state.task, _Bridge(self, state))
-
-    async def _run_countdown(self, state: _TaskState, message_id: str | None, seconds: int) -> None:
-        if seconds <= 0:
-            return
         deadline = time.monotonic() + seconds
-        while not state.veto.is_set():
+        while seconds > 0 and not veto.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
-            # Tick once per second (not every 5s) so short veto windows stay snappy.
+                break
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(state.veto.wait(), timeout=min(1.0, remaining))
-            if state.veto.is_set() or not message_id:
-                continue
-            with contextlib.suppress(Exception):
-                await self._surface.update_proposal_countdown(
-                    state.task.space_id,
-                    message_id,
-                    task_id=state.task.id,
-                    title=state.task.title,
+                await asyncio.wait_for(veto.wait(), timeout=min(1.0, remaining))
+            if not veto.is_set():
+                await self._panel.update_proposal_countdown(
+                    item.space_id,
+                    item.id,
+                    task_id=item.id,
+                    title=item.title,
                     seconds_left=max(0, int(deadline - time.monotonic())),
                 )
 
-    # -- human callbacks (panel buttons / chat cards / HTTP) ----------------
+        state.proposals.pop(item.id, None)
+        if veto.is_set():
+            log.info("proposal vetoed: %s", item.title)
+            return
+        await self._do_task(item.space_id, item.brief, title=item.title)
 
-    def cancel_task(self, task_id: str) -> bool:
-        state = self._tasks.get(task_id)
-        if state is None:
-            return False
-        state.veto.set()
-        if state.task.status is TaskStatus.RUNNING:
-            self._spawn(self._runner.stop_task(task_id), name=f"stop-{task_id}")
-        return True
-
-    def edit_brief(self, task_id: str, brief: str) -> bool:
-        state = self._tasks.get(task_id)
-        if state is None or state.task.status is not TaskStatus.PROPOSED:
-            return False
-        state.task.brief = brief
-        return True
-
-    def resolve(self, request_id: str, value: Any) -> bool:
-        pending = self._pending.pop(request_id, None)
-        if pending is None or pending.future.done():
-            return False
-        pending.future.set_result(value)
-        return True
+    # ── human input ──────────────────────────────────────────────────────────
 
     async def handle_panel_action(self, space_id: str, data: dict[str, Any]) -> None:
-        """Wired to ``PanelHub.on_action``."""
-        action = data.get("action")
-        task_id = data.get("taskId") or ""
-        request_id = data.get("requestId") or ""
-        if action in {"cancel", "stop"}:
-            self.cancel_task(task_id)
-        elif action == "edit":
-            self.edit_brief(task_id, str(data.get("value") or ""))
-        elif action == "approve":
-            self.resolve(request_id, True)
-        elif action == "deny":
-            self.resolve(request_id, False)
+        action = str(data.get("action") or "")
+        target = str(data.get("id") or data.get("taskId") or "")
+        state = self._state(space_id)
+
+        if action in ("cancel", "stop"):
+            if (veto := state.proposals.get(target)) is not None:
+                veto.set()
+            if (handle := state.running.get(target)) is not None:
+                handle.cancel()
+            state.suggestions.pop(target, None)
+
+        elif action == "run":
+            if (veto := state.proposals.get(target)) is not None:
+                # "Run now" just collapses the countdown to zero.
+                state.proposals.pop(target, None)
+                veto.clear()
+            if (item := state.suggestions.pop(target, None)) is not None:
+                await self._do_task(space_id, item.brief, title=item.title)
+
+        elif action == "dismiss":
+            state.suggestions.pop(target, None)
+
         elif action == "answer":
-            self.resolve(request_id, str(data.get("value") or ""))
+            request_id = str(data.get("requestId") or target)
+            future = state.pending_questions.pop(request_id, None)
+            if future is not None and not future.done():
+                future.set_result(str(data.get("value") or ""))
 
-    async def handle_panel_reply(self, space_id: str, data: dict[str, Any]) -> None:
-        """A human typed a follow-up in the panel; treat it as conversation."""
-        self._bus.publish_nowait(
-            ConversationEvent(
-                space_id=space_id,
-                source=Source.MEETING_CHAT,
-                kind=EventKind.MESSAGE,
-                speaker=str(data.get("userName") or "panel"),
-                text=str(data.get("text") or ""),
-            )
-        )
+    def _deliver_reply(self, state: _SpaceState, text: str) -> bool:
+        """Route a spoken reply to a waiting question, if exactly one is waiting.
 
-    async def _await_human(
-        self, task: Task, request_id: str, kind: str, timeout: float
-    ) -> Any | None:
+        With two or more outstanding there is no way to tell which was answered,
+        and guessing wrong is worse than letting the timeout fire.
+        """
+        waiting = [f for f in state.pending_questions.values() if not f.done()]
+        if len(waiting) != 1 or not text.strip():
+            return False
+        waiting[0].set_result(text.strip())
+        return True
+
+    async def ask_human(self, space_id: str, question: str, choices: list[str]) -> str | None:
+        state = self._state(space_id)
+        request_id = f"q_{now_ms()}"
         future: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = _Pending(
+        state.pending_questions[request_id] = future
+        await self._panel.post_question(
+            space_id,
+            task_id=request_id,
+            question=question,
+            choices=choices,
             request_id=request_id,
-            task_id=task.id,
-            space_id=task.space_id,
-            kind=kind,
-            future=future,
         )
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
+            return await asyncio.wait_for(
+                future, timeout=self._settings.approval_timeout_seconds
+            )
         except (TimeoutError, asyncio.CancelledError):
             return None
         finally:
-            self._pending.pop(request_id, None)
+            state.pending_questions.pop(request_id, None)
 
-    def _spawn(self, coro, *, name: str) -> None:
-        handle = asyncio.create_task(coro, name=name)
-        self._workers.add(handle)
-        handle.add_done_callback(self._workers.discard)
+    # ── screen share ─────────────────────────────────────────────────────────
 
-    def frames_for(self, space_id: str) -> list[bytes]:
-        return list(self._frames.get(space_id, ()))
-
-    async def tasks_for(self, space_id: str) -> list[Task]:
-        return await self._store.tasks_for_space(space_id)
-
-
-class _Bridge(TaskBridge):
-    """Connects one running agent to the humans, via the orchestrator's surfaces."""
-
-    def __init__(self, orch: Orchestrator, state: _TaskState) -> None:
-        self._orch = orch
-        self._state = state
-
-    @property
-    def _surface(self) -> Surface:
-        return self._orch._surface
-
-    def _thread(self) -> str | None:
-        return self._state.task.thread_id
-
-    async def on_started(self, task: Task) -> None:
-        await self._surface.post_text(task.space_id, f"▶️ Working on: {task.title}", self._thread())
-
-    async def on_finished(self, task: Task) -> None:
-        artifacts = await self._orch._store.artifacts_for_task(task.id)
-        urls = [self._orch._settings.artifact_url(task.id, a.filename) for a in artifacts]
-        icon = {
-            TaskStatus.COMPLETED: "✅",
-            TaskStatus.FAILED: "⚠️",
-            TaskStatus.STOPPED: "🛑",
-        }.get(task.status, "•")
-        # The result echo lands in the meeting chat; remember it so Zoom feeding it
-        # back does not re-trigger detection.
-        self._orch.note_agent_post(task.space_id, task.summary or task.title)
-        self._orch.note_agent_post(task.space_id, task.title)
-        await self._surface.post_result(
-            task.space_id,
-            task_id=task.id,
-            title=f"{icon} {task.title}",
-            summary=task.summary or "",
-            artifact_urls=urls,
-            thread_id=self._thread(),
-            post_to_chat=not self._state.chat_posted,
-        )
-        await self._orch._notify_pipeline(
-            task.space_id,
-            phase="listening",
-            detail=f"Finished: {task.title}",
-        )
-        # Capacity just freed up — promote anything that was waiting.
-        await self._orch._drain_queue(task.space_id)
-
-    async def on_tool_start(self, task: Task, tool_name: str, detail: str) -> None:
-        progress = getattr(self._surface, "post_agent_progress", None)
-        if progress is not None:
-            with contextlib.suppress(Exception):
-                await progress(task.space_id, task_id=task.id, tool_name=tool_name, detail=detail)
-                return
-        await self._surface.post_text(
-            task.space_id, f"· {tool_name} {detail}".rstrip(), self._thread()
-        )
-
-    async def on_tool_complete(self, task: Task, success: bool, error: str | None) -> None:
-        if not success and error:
-            log.debug("tool failed on %s: %s", task.id, error)
-
-    async def post_update(self, task: Task, text: str) -> None:
-        await self._surface.post_text(task.space_id, text, self._thread())
-
-    async def post_chat(self, task: Task, text: str) -> None:
-        self._orch.note_agent_post(task.space_id, text)
-        sender = getattr(self._surface, "send_chat_message", None)
-        if sender is not None:
-            await sender(task.space_id, text)
-        else:
-            await self._surface.post_text(task.space_id, text, self._thread())
-        self._state.chat_posted = True
-
-    async def ask_team(self, task: Task, question: str, choices: list[str]) -> str | None:
-        request_id = f"q-{task.id}-{now_ms()}"
-        await self._surface.post_question(
-            task.space_id,
-            task_id=task.id,
-            question=question,
-            choices=choices,
-            thread_id=self._thread(),
-        )
-        answer = await self._orch._await_human(
-            task, request_id, "question", self._orch._settings.approval_timeout_seconds
-        )
-        if answer is None:
-            return None
-        if isinstance(answer, dict):
-            return str(answer.get("value") or "")
-        return str(answer)
-
-    async def request_approval(self, task: Task, *, summary: str, detail: str) -> bool:
-        request_id = f"a-{task.id}-{now_ms()}"
-        await self._surface.post_approval(
-            task.space_id,
-            task_id=task.id,
-            request_id=request_id,
-            summary=summary,
-            detail=detail,
-            thread_id=self._thread(),
-        )
-        decision = await self._orch._await_human(
-            task, request_id, "approval", self._orch._settings.approval_timeout_seconds
-        )
-        if decision is None:
-            await self._surface.post_text(
-                task.space_id, f"⏱ Nobody approved: {summary} — skipping it.", self._thread()
-            )
-            return False
-        if isinstance(decision, dict):
-            return decision.get("action") == "approve"
-        return bool(decision)
-
-    async def deliver_artifact(self, task: Task, artifact: Artifact) -> None:
-        await self._surface.post_artifact(
-            task.space_id,
-            task_id=task.id,
-            filename=artifact.filename,
-            url=self._orch._settings.artifact_url(task.id, artifact.filename),
-            caption=artifact.caption,
-            is_image=artifact.is_image,
-            local_path=str(Path(artifact.path)),
-            thread_id=self._thread(),
-        )
-
-    def visual_attachments(self, task: Task) -> list[dict]:
+    def frames_for(self, space_id: str) -> list[dict]:
         return [
             {
                 "type": "blob",
                 "mime_type": "image/jpeg",
                 "data": base64.b64encode(frame).decode("ascii"),
             }
-            for frame in self._orch.frames_for(task.space_id)
+            for frame in self._state(space_id).frames
         ]
 
-    def record_message(self, task_id: str, content: str) -> None:
-        self._state.messages.append(content)
+    async def tasks_for(self, space_id: str) -> list[Task]:
+        return await self._store.tasks_for_space(space_id)
 
-    def last_message(self, task_id: str) -> str | None:
-        return self._state.messages[-1] if self._state.messages else None
+    def end_space(self, space_id: str) -> None:
+        """A meeting ended: cancel its work and release its state."""
+        state = self._spaces.pop(space_id, None)
+        if state is None:
+            return
+        for handle in state.running.values():
+            handle.cancel()
+        for future in state.pending_questions.values():
+            if not future.done():
+                future.cancel()
 
 
-_YES = {"yes", "y", "ok", "okay", "approve", "approved", "go", "go ahead", "do it", "sure", "yep"}
-_NO = {"no", "n", "stop", "deny", "denied", "reject", "dont", "don't", "cancel"}
+# ── helpers ──────────────────────────────────────────────────────────────────
 
 
-def _reads_as_yes(text: str) -> bool | None:
-    normalized = text.strip().lower().rstrip("!.")
-    if normalized in _YES:
-        return True
-    if normalized in _NO:
-        return False
-    return None
+def _title_of(request: str, limit: int = 72) -> str:
+    text = " ".join(request.split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _agent_system(workspace: Path) -> str:
+    return f"""You are Atrium, an autonomous teammate inside a live Zoom meeting. \
+People are waiting while you work, so speed matters more than polish.
+
+Your working directory is {workspace}
+Write every file there, using a plain relative filename like chart.png. Never use \
+an absolute path and never write to a home directory — those writes are blocked.
+
+Rules:
+* Do the SIMPLEST thing that satisfies the request, then stop. No extra formats, \
+no duplicate outputs, no confirming, no exploring the machine.
+* Produce exactly ONE deliverable unless more were explicitly asked for.
+* For a chart: one Python script with matplotlib, one clean PNG with readable \
+labels and a title. Save it and stop.
+* Your final message is read aloud into the meeting. One or two short sentences, \
+result first, no preamble, no restating the task."""

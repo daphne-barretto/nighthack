@@ -2,12 +2,18 @@
 
 Two modes, one pipeline:
 
-* live      — Zoom RTMS + Team Chat webhooks feed the bus
+* live      — Zoom RTMS webhooks feed the bus
 * --replay  — a recorded transcript feeds the *same* bus
 
-Replay exists because RTMS needs developer credits and account-level admin enablement,
-which cannot be provisioned from here. Everything downstream of the bus is identical in
-both modes, so replay is a real end-to-end exercise of the system, not a mock.
+Everything downstream of the bus is identical in both, so replay is a real
+end-to-end exercise rather than a mock. It is also the only way to work on this
+without a provisioned Zoom account.
+
+Startup is deliberately loud. The previous version created its model client
+lazily inside the detector, so an expired credential surfaced as a swallowed
+exception and a pipeline that simply went quiet — every meeting looked like the
+product was broken with no indication why. Boot now proves the backend works
+before accepting a single utterance, or refuses to start.
 """
 
 from __future__ import annotations
@@ -20,26 +26,24 @@ import signal
 from pathlib import Path
 
 from aiohttp import web
-from copilot import CopilotClient
 from dotenv import load_dotenv
 
-# Export .env into os.environ so Copilot / RTMS SDKs can read COPILOT_* and ZM_RTMS_*.
-# override=True so a stale shell export of ATRIUM_MODEL etc. cannot silently beat .env.
+# Export .env into os.environ so the RTMS SDK can read ZM_RTMS_*.
+# override=True so a stale shell export cannot silently beat .env.
 load_dotenv(override=True)
 
-from .agent.runner import AgentRunner
-from .bus import EventBus
-from .detect.detector import ActionItemDetector
-from .ingest.replay import TranscriptReplay
-from .ingest.rtms_ingest import RtmsIngest
-from .ingest.teamchat_ingest import TeamChatIngest
-from .orchestrator import Orchestrator
-from .settings import get_settings
-from .store import Store
-from .surfaces.base import CompositeSurface, NullSurface
-from .surfaces.panel import PanelHub, PanelSurface
-from .surfaces.teamchat import TeamChatSurface
-from .web.server import build_app
+from .agent.backends import BackendUnavailable, build_backend  # noqa: E402
+from .bus import EventBus  # noqa: E402
+from .detect.detector import ActionItemDetector  # noqa: E402
+from .ingest.replay import TranscriptReplay  # noqa: E402
+from .ingest.rtms_ingest import RtmsIngest  # noqa: E402
+from .ingest.teamchat_ingest import TeamChatIngest  # noqa: E402
+from .orchestrator import Orchestrator  # noqa: E402
+from .settings import get_settings  # noqa: E402
+from .store import Store  # noqa: E402
+from .surfaces.panel import PanelHub, PanelSurface  # noqa: E402
+from .surfaces.teamchat import TeamChatSurface  # noqa: E402
+from .web.server import build_app  # noqa: E402
 
 log = logging.getLogger("atrium")
 
@@ -55,108 +59,95 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--speed", type=float, default=1.0, help="Replay speed multiplier.")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
-        "--skip-preflight",
-        action="store_true",
-        help="Skip the startup model-availability check.",
+        "--backend",
+        default=None,
+        help="Override ATRIUM_AGENT_BACKEND (claude, copilot, local, auto).",
     )
     return parser.parse_args(argv)
 
 
-async def start_shared_client(settings) -> CopilotClient | None:
-    """Start the one Copilot CLI client shared by the detector and agent runner.
-
-    Warming it once at boot means the first detection and the first agent task
-    skip the multi-second CLI cold start. Returns None on failure so callers
-    fall back to lazy per-component clients.
-    """
-    client = CopilotClient(**settings.copilot_auth_kwargs())
-    try:
-        async with asyncio.timeout(120):
-            await client.start()
-        return client
-    except Exception:
-        log.warning("could not pre-start Copilot client — will start lazily", exc_info=True)
-        with contextlib.suppress(Exception):
-            await client.stop()
-        return None
-
-
-async def preflight_models(settings, client: CopilotClient | None) -> None:
-    """Fail fast if a configured model isn't available to this account.
-
-    Without this, an unavailable model surfaces much later as a swallowed
-    exception inside the detector or agent runner — the pipeline just goes
-    quiet, which is the hardest possible failure to debug live in a meeting.
-    """
-    if client is None:
-        log.warning("no Copilot client — skipping model preflight")
-        return
-    try:
-        async with asyncio.timeout(60):
-            available = {getattr(m, "id", str(m)) for m in await client.list_models()}
-    except TimeoutError:
-        log.warning("model preflight timed out — continuing without validation")
-        return
-    except Exception:
-        log.warning("model preflight failed — continuing without validation", exc_info=True)
-        return
-
-    wanted = {"ATRIUM_MODEL": settings.model, "ATRIUM_DETECTOR_MODEL": settings.detector_model}
-    missing = {k: v for k, v in wanted.items() if v not in available}
-    if missing:
-        raise SystemExit(
-            "Configured model(s) unavailable: "
-            + ", ".join(f"{k}={v!r}" for k, v in missing.items())
-            + "\nAvailable: "
-            + ", ".join(sorted(available))
+def _banner(settings, backend_name: str) -> None:
+    """Say plainly what will and will not work, before anyone joins a call."""
+    lines = [
+        f"backend        : {backend_name}",
+        f"wake words     : {', '.join(settings.wake_words)}",
+        f"ambient        : {'on' if settings.ambient else 'off (addressed requests only)'}",
+        f"guard          : {'enforcing' if settings.enforce_guard else 'OFF — agents unsandboxed'}",
+        f"public url     : {settings.public_url}",
+        f"RTMS (listen)  : {'configured' if settings.rtms_enabled else 'NOT configured'}",
+        f"Team Chat      : {'configured' if settings.team_chat_enabled else 'not configured'}",
+    ]
+    log.info("Atrium ready\n    " + "\n    ".join(lines))
+    if not settings.rtms_enabled:
+        log.warning(
+            "No RTMS credentials: Atrium cannot hear a meeting. "
+            "Type into the panel, or run with --replay."
         )
-    log.info("models ok: %s (agent), %s (detector)", settings.model, settings.detector_model)
+    if settings.public_url.startswith("http://localhost"):
+        log.warning(
+            "ATRIUM_PUBLIC_URL is localhost — Zoom cannot reach webhooks or "
+            "artifact images. Start a tunnel and set it."
+        )
 
 
-async def run(args: argparse.Namespace) -> None:
+async def run(args: argparse.Namespace) -> int:
     settings = get_settings()
-    copilot = await start_shared_client(settings)
-    if not args.skip_preflight:
-        await preflight_models(settings, copilot)
-    bus = EventBus(asyncio.get_running_loop())
+    if args.backend:
+        settings.agent_backend = args.backend
 
+    try:
+        backend = await build_backend(settings)
+    except BackendUnavailable as exc:
+        log.error("No agent backend is available.\n%s", exc)
+        log.error(
+            "Fix one of:\n"
+            "  * Claude  — install the CLI and sign in (`claude`), or set ANTHROPIC_API_KEY\n"
+            "  * Copilot — set COPILOT_GITHUB_TOKEN to a PAT on a Copilot-entitled account\n"
+            "  * Offline — ATRIUM_AGENT_BACKEND=local for a deterministic, no-network demo"
+        )
+        return 2
+
+    bus = EventBus(asyncio.get_running_loop(), maxsize=settings.bus_queue_size)
     store = Store(settings.db_path)
     await store.connect()
 
     hub = PanelHub()
-    surfaces = [PanelSurface(hub)]
-    if settings.team_chat_enabled:
-        surfaces.append(TeamChatSurface(settings=settings))
-    else:
-        log.warning("Team Chat credentials absent — persistent chat delivery disabled")
-        surfaces.append(NullSurface())
-    surface = CompositeSurface(surfaces)
+    panel = PanelSurface(hub)
+    chat = TeamChatSurface(settings=settings) if settings.team_chat_enabled else None
+    if chat is None:
+        log.info("Team Chat not configured — results stay in the panel and meeting chat")
 
     orchestrator = Orchestrator(
         bus,
         store,
-        surface,
+        panel,
+        backend,
+        chat=chat,
         settings=settings,
-        runner=AgentRunner(store, settings, client=copilot),
-        detector=ActionItemDetector(store, settings=settings, client=copilot),
+        detector=ActionItemDetector(store, settings=settings, backend=backend),
     )
     hub.on_action = orchestrator.handle_panel_action
-    hub.on_reply = orchestrator.handle_panel_reply
+    hub.on_ask = orchestrator.handle_panel_ask
 
     rtms = RtmsIngest(bus, settings) if settings.rtms_enabled else None
     teamchat = TeamChatIngest(bus, settings)
 
     app = build_app(
-        settings=settings, orchestrator=orchestrator, hub=hub, rtms=rtms, teamchat=teamchat
+        settings=settings,
+        orchestrator=orchestrator,
+        hub=hub,
+        rtms=rtms,
+        teamchat=teamchat,
+        store=store,
     )
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, settings.host, settings.port)
     await site.start()
-    log.info("serving on http://%s:%s (public: %s)", settings.host, settings.port,
-             settings.public_url)
+    log.info("serving on http://%s:%s", settings.host, settings.port)
 
     await orchestrator.start()
+    _banner(settings, backend.name)
 
     tasks: list[asyncio.Task] = []
     if args.replay:
@@ -165,8 +156,6 @@ async def run(args: argparse.Namespace) -> None:
         log.info("replaying %s at %.1fx into space %s", args.replay, args.speed, args.space)
     elif rtms is not None:
         tasks.append(asyncio.create_task(rtms.run(), name="rtms"))
-    else:
-        log.warning("no RTMS credentials and no --replay: only Team Chat webhooks will be read")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -183,10 +172,15 @@ async def run(args: argparse.Namespace) -> None:
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        if rtms is not None:
+            await rtms.close()
         await orchestrator.stop()
-        await surface.close()
+        await backend.close()
+        if chat is not None:
+            await chat.close()
         await runner.cleanup()
         await store.close()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -196,10 +190,9 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
     try:
-        asyncio.run(run(args))
+        return asyncio.run(run(args))
     except KeyboardInterrupt:
-        pass
-    return 0
+        return 0
 
 
 if __name__ == "__main__":

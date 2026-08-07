@@ -97,7 +97,7 @@ async def test_disabled_mode_returns_none_without_http() -> None:
     await surface.close()
 
 
-async def test_post_text_payload_and_reply_main_message_id() -> None:
+async def test_post_text_payload_and_reply_to() -> None:
     transport = _make_transport()
     surface = TeamChatSurface(
         settings=_make_settings(),
@@ -111,7 +111,7 @@ async def test_post_text_payload_and_reply_main_message_id() -> None:
     assert result == "msg_xyz"
     chat_req = next(r for r in transport.requests if "im/chat/messages" in str(r.url))
     body = json.loads(chat_req.content)
-    assert body["reply_main_message_id"] == "parent_msg"
+    assert body["reply_to"] == "parent_msg"
     assert body["to_jid"] == "channel@conference.xmpp.zoom.us"
 
     await surface.close()
@@ -128,7 +128,7 @@ async def test_post_text_no_thread_omits_reply_field() -> None:
 
     chat_req = next(r for r in transport.requests if "im/chat/messages" in str(r.url))
     body = json.loads(chat_req.content)
-    assert "reply_main_message_id" not in body
+    assert "reply_to" not in body
 
     await surface.close()
 

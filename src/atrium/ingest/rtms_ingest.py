@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -159,8 +160,13 @@ class RtmsIngest:
         event_name = payload.get("event", "")
         if "rtms_started" in event_name:
             self._handle_rtms_started(payload)
-        elif "rtms_stopped" in event_name:
+        elif "rtms_stopped" in event_name or "rtms_interrupted" in event_name:
+            # `meeting.rtms_interrupted` is a real event that matched neither
+            # branch before, so the client stayed in the registry forever and
+            # its SDK handle and poll slot leaked.
             self._handle_rtms_stopped(payload)
+        elif "concurrency" in event_name:
+            log.warning("RTMS concurrency limit signalled: %s", event_name)
 
     def _handle_rtms_started(self, payload: dict) -> None:
         if _rtms is None:
@@ -169,7 +175,10 @@ class RtmsIngest:
 
         inner = payload.get("payload", {})
         stream_id = inner.get("rtms_stream_id", "")
-        meeting_uuid = inner.get("meeting_uuid", "") or stream_id
+        # A webinar payload carries webinar_uuid instead. Falling through to the
+        # stream id produced a space the panel could never subscribe to, so the
+        # transcript flowed into a room with nobody in it.
+        meeting_uuid = inner.get("meeting_uuid") or inner.get("webinar_uuid") or ""
         space_id = meeting_uuid or stream_id
 
         if not stream_id:
@@ -179,6 +188,18 @@ class RtmsIngest:
         with self._lock:
             if stream_id in self._clients:
                 log.debug("duplicate rtms_started for stream %s — ignoring", stream_id)
+                return
+            # Zoom fires two rtms_started events with the SAME meeting_uuid but
+            # DIFFERENT stream ids when a dev and a production app share one
+            # webhook endpoint. Deduping on stream id alone accepted both and
+            # published every utterance twice.
+            if space_id in set(self._space_ids.values()):
+                log.warning(
+                    "already streaming meeting %s — ignoring second stream %s "
+                    "(two Marketplace apps pointing at this endpoint?)",
+                    space_id,
+                    stream_id,
+                )
                 return
             self._space_ids[stream_id] = space_id
             if space_id not in self._deskshare_buffers:
@@ -195,7 +216,13 @@ class RtmsIngest:
         tp = _rtms.TranscriptParams()
         english = getattr(_rtms.TranscriptLanguage, "ENGLISH", None)
         if english is not None:
-            tp.src_language = english  # avoids ~30 s language auto-detection
+            tp.src_language = english
+        # `enable_lid` (language identification) defaults to True and is an
+        # INDEPENDENT knob from src_language — setting the language alone does
+        # not skip auto-detection, which costs roughly 30s before the first word
+        # of transcript arrives. That delay is most of "why is it so slow".
+        if hasattr(tp, "enable_lid"):
+            tp.enable_lid = False
         client.set_transcript_params(tp)
 
         dp = _rtms.DeskshareParams()
@@ -273,8 +300,9 @@ class RtmsIngest:
             try:
                 user_join = getattr(_rtms, "USER_JOIN", 0)
                 user_leave = getattr(_rtms, "USER_LEAVE", 1)
-                name = getattr(participant, "userName", None) or getattr(
-                    participant, "user_name", ""
+                # The SDK's Participant exposes `.name` / `.id`, not userName.
+                name = getattr(participant, "name", None) or getattr(
+                    participant, "userName", ""
                 )
                 if op == user_join:
                     log.debug("user joined %s: %s", space_id, name)
@@ -283,34 +311,14 @@ class RtmsIngest:
             except Exception:
                 log.exception("error in on_user_update callback")
 
-        # In-meeting chat — delivered via the generic event extension callback
-        if hasattr(client, "on_event_ex"):
-            import json as _json
-
-            @client.on_event_ex
-            def _on_event_ex(data_str: str) -> None:
-                try:
-                    evt_data = _json.loads(data_str)
-                except Exception:
-                    return
-                content = evt_data.get("content") or evt_data.get("message") or ""
-                if not content:
-                    return
-                sender = (
-                    evt_data.get("senderName")
-                    or evt_data.get("sender_name")
-                    or "unknown"
-                )
-                sender_id = evt_data.get("senderId") or evt_data.get("sender_id")
-                evt = ConversationEvent(
-                    source=Source.MEETING_CHAT,
-                    kind=EventKind.MESSAGE,
-                    speaker=sender,
-                    speaker_id=str(sender_id) if sender_id is not None else None,
-                    text=content,
-                    space_id=space_id,
-                )
-                self._bus.publish_threadsafe(evt)
+        # NOTE: there is deliberately no in-meeting chat handler here.
+        # Chat exists in the RTMS wire protocol (MEDIA_DATA_CHAT), but the Python
+        # SDK exposes no chat callback — no on_chat_data, no ChatParams — and
+        # `on_event_ex` only receives event-update JSON for events some *other*
+        # typed callback already subscribed to. A handler was previously wired to
+        # on_event_ex looking for a "content" field that never arrives; it ran on
+        # every active-speaker change and did nothing. Typed requests reach
+        # Atrium through the panel composer instead.
 
         with self._lock:
             self._clients[stream_id] = client
@@ -349,8 +357,12 @@ class RtmsIngest:
 
     # -- lifecycle ------------------------------------------------------------
 
+    def stream_count(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
     async def run(self) -> None:
-        """Bind the event bus loop and start the RTMS async event loop."""
+        """Bind the bus loop and drive the RTMS poll loop off the serving thread."""
         self._bus.bind_loop(asyncio.get_running_loop())
 
         if _rtms is None:
@@ -361,5 +373,33 @@ class RtmsIngest:
             log.info("RTMS not enabled (zm_rtms_client/secret not configured)")
             return
 
-        log.info("Starting RTMS async event loop")
+        # `rtms.run_async()` polls inline on whatever loop awaits it, and the
+        # blocking join handshake runs there too — which meant the aiohttp
+        # server, the webhook endpoint and every panel WebSocket froze for the
+        # duration of a join. Run the SDK's own event loop on a dedicated thread
+        # instead and keep the serving loop free.
+        loop = asyncio.get_running_loop()
+        if hasattr(_rtms, "EventLoop"):
+            self._event_loop = _rtms.EventLoop()
+            log.info("starting RTMS event loop on a dedicated thread")
+            await loop.run_in_executor(self._executor, self._event_loop.start)
+            return
+
+        log.info("starting RTMS async event loop (SDK has no EventLoop; using run_async)")
         await _rtms.run_async()
+
+    async def close(self) -> None:
+        """Leave every stream and release the worker threads."""
+        with self._lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+            self._space_ids.clear()
+        for client in clients:
+            with contextlib.suppress(Exception):
+                client.leave()
+        event_loop = getattr(self, "_event_loop", None)
+        if event_loop is not None:
+            with contextlib.suppress(Exception):
+                event_loop.stop()
+            self._event_loop = None
+        self._executor.shutdown(wait=False, cancel_futures=True)

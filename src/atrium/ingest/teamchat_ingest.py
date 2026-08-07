@@ -37,14 +37,24 @@ class TeamChatIngest:
         if not text:
             return None
 
-        # The sender field may be a JID or a plain user ID depending on the webhook type.
+        # The documented `chat_message.sent` payload identifies the sender by
+        # `contact_email` / `contact_id` — there is no `sender`, `sender_jid` or
+        # `sender_display_name` field. Reading those produced "unknown" for every
+        # speaker and made the bot-echo guard below permanently unreachable, so
+        # the bot could react to its own posts.
         sender_jid: str = (
-            obj.get("sender")
+            obj.get("contact_id")
+            or obj.get("sender")
             or obj.get("sender_jid")
             or obj.get("user_jid")
             or ""
         )
-        sender_name: str = obj.get("sender_display_name") or sender_jid or "unknown"
+        sender_name: str = (
+            obj.get("contact_email")
+            or obj.get("sender_display_name")
+            or sender_jid
+            or "unknown"
+        )
         channel_id: str = obj.get("channel_id") or obj.get("to_jid") or ""
 
         # Ignore messages authored by our own bot to prevent feedback loops
@@ -61,6 +71,38 @@ class TeamChatIngest:
             speaker_id=sender_jid or None,
             text=text,
             space_id=channel_id,
+        )
+        self._bus.publish_nowait(evt)
+        return evt
+
+    def handle_meeting_chat(self, payload: dict) -> ConversationEvent | None:
+        """Parse ``meeting.chat_message_sent`` — in-meeting chat, not Team Chat.
+
+        A different event with a differently-shaped payload: the message nests
+        one level deeper, under ``payload.object.chat_message``. It also only
+        fires when the account has in-meeting chat DLP enabled *and* the app is
+        allow-listed, so treat it as a bonus input rather than a dependency.
+        """
+        obj = (payload.get("payload") or {}).get("object") or {}
+        message = obj.get("chat_message") or {}
+
+        text = message.get("message_content") or ""
+        if not text:
+            return None
+
+        sender_name = message.get("sender_name") or "unknown"
+        space_id = str(obj.get("meeting_uuid") or obj.get("uuid") or "")
+        if not space_id:
+            log.debug("meeting.chat_message_sent without a meeting uuid — ignoring")
+            return None
+
+        evt = ConversationEvent(
+            source=Source.MEETING_CHAT,
+            kind=EventKind.MESSAGE,
+            speaker=sender_name,
+            speaker_id=str(message.get("sender_id") or "") or None,
+            text=text,
+            space_id=space_id,
         )
         self._bus.publish_nowait(evt)
         return evt
