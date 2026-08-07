@@ -31,6 +31,7 @@ import base64
 import collections
 import contextlib
 import logging
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,7 @@ from typing import Any
 
 from .agent.artifacts import ArtifactHarvester
 from .agent.backends.base import AgentBackend, EventKind
+from .agent.connectors import CONNECTORS, build_mcp_servers
 from .agent.guard import Guard
 from .bus import EventBus
 from .detect.detector import ActionItemDetector
@@ -376,7 +378,15 @@ class Orchestrator:
             running=len(state.running),
         )
 
-        workspace = self._workspace_for(task)
+        # Two directories, deliberately. The agent works in whatever directory
+        # the backend gives it — with a warm pool that is shared scratch space,
+        # wiped between tasks. Artifacts are copied out into the task's own
+        # permanent directory, because their URLs get posted into meeting chat
+        # and must keep resolving after the next task reuses the slot.
+        task_dir = self._workspace_for(task)
+        task.workspace = str(task_dir)
+        await self._store.save_task(task)
+        workspace = task_dir
         harvester: ArtifactHarvester | None = None
         guard: Guard | None = None
         summary = ""
@@ -391,18 +401,18 @@ class Orchestrator:
                 return GuardDecision.yes()
             return guard(name, payload)
 
+        connectors = build_mcp_servers(self._settings)
         try:
             async for event in self._backend.run(
-                self._build_prompt(task, workspace),
+                self._build_prompt(task),
                 workspace=workspace,
-                system=_agent_system(workspace),
+                system=_agent_system(connectors),
+                mcp_servers=connectors or None,
                 guard=dispatch,
                 budget_seconds=float(self._settings.task_budget_seconds),
             ):
                 if event.kind is EventKind.STARTED:
                     workspace = Path(event.meta.get("workspace") or workspace)
-                    task.workspace = str(workspace)
-                    await self._store.save_task(task)
                     guard = Guard(
                         workspace=workspace,
                         enforce=self._settings.enforce_guard,
@@ -411,7 +421,7 @@ class Orchestrator:
                     harvester = ArtifactHarvester(
                         task.id,
                         workspace,
-                        sink=lambda a: self._deliver_artifact(task, a),
+                        sink=lambda a: self._deliver_artifact(task, a, task_dir),
                         max_bytes=self._settings.max_artifact_bytes,
                         settle_seconds=self._settings.artifact_settle_seconds,
                     )
@@ -507,16 +517,30 @@ class Orchestrator:
         workspace.mkdir(parents=True, exist_ok=True)
         return workspace
 
-    def _build_prompt(self, task: Task, workspace: Path) -> str:
+    def _build_prompt(self, task: Task) -> str:
+        # Deliberately no absolute path. The backend decides where the agent
+        # actually runs (a warm pooled slot has its own directory), so naming a
+        # path here told the agent to write somewhere the guard would refuse.
         return (
             f"{task.brief}\n\n"
-            f"(This came from a live meeting. Your working directory is {workspace} — "
-            f"write every file there using a plain relative filename.)"
+            "(This came from a live meeting. You are already in the right working "
+            "directory — save files with plain relative names like chart.png.)"
         )
 
-    async def _deliver_artifact(self, task: Task, artifact: Artifact) -> None:
+    async def _deliver_artifact(
+        self, task: Task, artifact: Artifact, task_dir: Path | None = None
+    ) -> None:
         if not await self._store.add_artifact(artifact):
             return
+        # Copy out of the (possibly shared, possibly wiped) run directory so the
+        # URL posted into meeting chat keeps working.
+        if task_dir is not None:
+            with contextlib.suppress(OSError):
+                task_dir.mkdir(parents=True, exist_ok=True)
+                kept = task_dir / artifact.filename
+                if Path(artifact.path).resolve() != kept.resolve():
+                    shutil.copy2(artifact.path, kept)
+                    artifact.path = str(kept)
         await self._panel.post_artifact(
             task.space_id,
             task_id=task.id,
@@ -699,13 +723,21 @@ def _title_of(request: str, limit: int = 72) -> str:
     return text[: limit - 1].rsplit(" ", 1)[0] + "…"
 
 
-def _agent_system(workspace: Path) -> str:
+def _agent_system(connectors: dict[str, Any] | None = None) -> str:
+    reach = ""
+    if connectors:
+        names = ", ".join(CONNECTORS[c].label for c in connectors if c in CONNECTORS)
+        reach = (
+            f"\n\nYou can also reach: {names}. Use those tools when the request "
+            f"names one of them; otherwise stay in your workspace."
+        )
     return f"""You are Atrium, an autonomous teammate inside a live Zoom meeting. \
-People are waiting while you work, so speed matters more than polish.
+People are waiting while you work, so speed matters more than polish.{reach}
 
-Your working directory is {workspace}
-Write every file there, using a plain relative filename like chart.png. Never use \
-an absolute path and never write to a home directory — those writes are blocked.
+You are already in the correct working directory. Save every file with a plain \
+relative filename like chart.png — never an absolute path, never a home directory. \
+Writes outside your working directory are blocked, and `cd` elsewhere is blocked. \
+If you need to know where you are, run `pwd`.
 
 Rules:
 * Do the SIMPLEST thing that satisfies the request, then stop. No extra formats, \

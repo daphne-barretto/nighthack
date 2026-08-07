@@ -179,6 +179,9 @@ class ClaudeBackend(AgentBackend):
             allowed_tools=list(DEFAULT_TOOLS),
             setting_sources=[],
             strict_mcp_config=True,
+            # Host skills are irrelevant to a meeting task and cost a turn to
+            # load and consider.
+            skills=[],
             permission_mode="bypassPermissions",
             include_partial_messages=True,
         )
@@ -248,6 +251,7 @@ class ClaudeBackend(AgentBackend):
             for slot in self._pool:
                 if not slot.busy:
                     slot.busy = True
+                    _wipe(slot.workspace)
                     return slot, False
         index = len(self._pool) + int(uuid.uuid4().int % 1000)
         slot = await self._new_slot(index)
@@ -261,6 +265,10 @@ class ClaudeBackend(AgentBackend):
             with contextlib.suppress(OSError):
                 shutil.rmtree(slot.workspace, ignore_errors=True)
             return
+        # A pooled directory is scratch space shared by every task that lands on
+        # this slot. Anything left behind would be harvested as the *next*
+        # task's output, so callers must copy out what they want to keep.
+        _wipe(slot.workspace)
         async with self._pool_lock:
             slot.busy = False
 
@@ -318,6 +326,9 @@ class ClaudeBackend(AgentBackend):
             mcp_servers=mcp_servers or {},
             setting_sources=[],
             strict_mcp_config=True,
+            # Host skills are irrelevant to a meeting task and cost a turn to
+            # load and consider.
+            skills=[],
             permission_mode="bypassPermissions",
             include_partial_messages=True,
         )
@@ -367,7 +378,10 @@ class ClaudeBackend(AgentBackend):
                     elif isinstance(message, ResultMessage):
                         yield AgentEvent(
                             EventKind.RESULT,
-                            text="".join(final).strip(),
+                            # The LAST message, not every message concatenated:
+                            # this text is read into the meeting, and the agent's
+                            # running commentary is not the result.
+                            text=(final[-1] if final else "").strip(),
                             meta={
                                 "cost_usd": getattr(message, "total_cost_usd", None),
                                 "duration_ms": getattr(message, "duration_ms", None),
@@ -392,7 +406,7 @@ class ClaudeBackend(AgentBackend):
             return
 
         # The stream ended without a ResultMessage — still terminate cleanly.
-        yield AgentEvent(EventKind.RESULT, text="".join(final).strip())
+        yield AgentEvent(EventKind.RESULT, text=(final[-1] if final else "").strip())
 
     @staticmethod
     def _check(guard: Guard | None, block: Any) -> AgentEvent | None:
@@ -415,6 +429,16 @@ class ClaudeBackend(AgentBackend):
             ok=False,
             detail=f"blocked: {decision.reason}",
         )
+
+
+def _wipe(directory: Path) -> None:
+    """Empty a scratch directory without removing it (the client's cwd lives here)."""
+    with contextlib.suppress(OSError):
+        for child in directory.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
 
 
 def _describe(payload: Any) -> str:
