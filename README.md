@@ -1,168 +1,223 @@
 # Atrium
 
-**Agents that are already in the room.**
+**An agent that is already in the room.**
 
-People decide things in meetings and chats, and then somebody has to go and do the work.
-Atrium removes that step. It listens to the conversation, notices concrete requests, says
-what it is about to do, does it with real tools, and puts the result back into the same
-conversation — while people are still talking.
-
-Nobody has to notice the request, phrase it as a prompt, or leave to get it done.
+People decide things in meetings and then somebody has to go and do the work.
+Atrium removes that step. It listens, notices when someone asks for something,
+and answers or does it — while people are still talking.
 
 ```
-Zoom RTMS / Team Chat / replay
-   -> ConversationEvent            normalize every source into one shape
-   -> detector                     debounced; what did someone actually ask for?
-   -> proposal + veto window       "starting this in 30s" — the circuit breaker
-   -> AgentRunner                  Copilot SDK, sandboxed per-task workspace
-   -> artifact harvester           notice files the agent produced
-   -> Surface                      back into Zoom: panel + Team Chat
+Zoom RTMS / panel / replay
+  → ConversationEvent      every source normalized into one shape
+  → triage                 local, no model: is this even a request?
+  → echo | answer | agent   three paths, three orders of magnitude
+  → back into the meeting   panel card + Zoom chat + artifacts
 ```
 
-## Status
+## What it costs to say something to it
 
-The pipeline is built and runs end-to-end with real agents. A live replay run completed
-real tasks and delivered real files:
+Measured end to end against the live backend (`scripts/verify_live.py`):
 
-```
-task_3d679ff46473 | completed | Added the calibration-fix section to lab_runbook.md...
-task_605161d6884b | completed | Draft saved as calibration_fix_slack_draft.txt...
-```
+| You say | Path | Time |
+|---|---|---|
+| "I think that went well" | ignored | **0** — never reaches a model |
+| "Atrium, post 'standup at 10' in the chat" | echo | **0.05s** — no model call |
+| "Atrium, what's 12% of 4800?" | answer | **2.0s** |
+| "Atrium, plot 82, 61 and 74 as a bar chart" | agent | **8.4s** to a rendered PNG |
 
-**What is not done: no Zoom credentials exist yet, so no data has ever flowed from a real
-Zoom meeting.** The ingest code is written and unit-tested but has never been connected.
-That provisioning is the remaining work — see the runbook below and issue #2.
+The old pipeline sent all four down the same route: wait for silence, run an
+extractor model, create a fresh agent session, run a tool loop. That is the right
+machinery for the fourth row and roughly thirty seconds of overhead for the
+first three.
 
-## Quickstart (no Zoom account needed)
+## Quickstart
 
-Replay feeds a recorded transcript through the *identical* pipeline, so it exercises
-everything except the Zoom transport.
+Needs Python 3.12+ and an authenticated [`claude`](https://claude.com/claude-code)
+CLI (`claude auth`). No API key, no Zoom account.
 
 ```bash
 uv venv --python 3.12
-uv pip install -e ".[dev]"
-python -m copilot download-runtime        # one-time
-
-PYTHONPATH=src python -m atrium \
-  --replay samples/meeting_transcript.jsonl --speed 50
+uv pip install -e ".[dev,zoom]"
+PYTHONPATH=src python -m atrium --replay samples/meeting_transcript.jsonl --speed 20
 ```
 
-Open <http://localhost:8080> for the panel. Tests: `pytest -q` (71).
+Open <http://localhost:8080>. Type into the composer at the bottom — that is the
+same path a spoken request takes, minus Zoom.
 
-## Choosing how Atrium hears the meeting
+Verify the whole thing actually works:
 
-This is the decision that determines your setup time. **The Zoom Apps SDK cannot read a
-meeting** — verified against `@zoom/appssdk` `dist/sdk.d.ts`: zero occurrences of
-`caption` or `transcript`, and `getMeetingChatContext` returns only a `chatChannelUUID`,
-not messages. So there are exactly two read paths.
+```bash
+PYTHONPATH=src python scripts/verify_live.py
+```
 
-| | **Path A — RTMS (voice)** | **Path B — Team Chat (typed)** |
+That boots the real server, connects a real WebSocket panel, and checks 19
+behaviours including latency budgets, the sandbox, and artifact delivery.
+
+## How it decides what to do
+
+**Addressed vs overheard** is the distinction that makes it safe to leave on.
+
+*Addressed* — you said the wake word. The request is unambiguous, so it runs
+immediately: no debounce, no extractor, no veto window. Transcription mangles
+proper nouns constantly, so "Atrius" and "Attrium" also wake it; "Adrian" does
+not.
+
+*Overheard* — nobody addressed it. A local pass first decides whether the words
+even look like a request; a corpus of ordinary meeting noise (backchannel,
+hypotheticals, "can you hear me?", "I already sent that") provably reaches zero
+model calls. What survives goes to the extractor on a pause in speech, and then:
+
+- **≥ `ATRIUM_AUTORUN_CONFIDENCE`** → announced with a countdown, then runs
+  unless someone cancels
+- **below it** → offered as a suggestion in the panel that nobody has to act on
+
+Set `ATRIUM_AMBIENT=false` to switch overhearing off entirely.
+
+## Agent backends
+
+`ATRIUM_AGENT_BACKEND` selects one; the default `auto` probes in order and
+reports why each candidate failed rather than going quiet.
+
+| | Needs | Notes |
 |---|---|---|
-| People | just talk | type the ask in meeting chat |
-| Needs | RTMS scopes + **developer credits** + **account-admin enablement** | Server-to-Server OAuth + a chatbot |
-| Self-serve | no — admin gated | **yes** |
-| Setup | days (external approval) | ~30 minutes |
+| `claude` | an authenticated `claude` CLI | Default. Warm persistent clients — process startup is paid once at boot, not per request. |
+| `copilot` | `COPILOT_GITHUB_TOKEN` on a Copilot-entitled account | Probes auth at startup and refuses to start on a dead credential. |
+| `local` | nothing | Deterministic, no network. Used by the test suite; also a usable offline demo. |
 
-Both paths publish the same `ConversationEvent`, so **starting with Path B is not
-throwaway** — moving to voice later is configuration, not a rewrite.
+## Safety
 
-With *continuous meeting chat* enabled, in-meeting chat **is** a Team Chat channel, so
-Path B still delivers results into the live call.
+Agents run unattended on someone's laptop on behalf of whoever is talking, so
+the guard ([`agent/guard.py`](src/atrium/agent/guard.py)) actually denies:
 
-## Path B runbook — fastest route to a real call
+- writes outside the task workspace — including through a symlink
+- anything touching credentials (`.env`, `.ssh`, `.aws`, `.netrc`, …), which
+  stays denied even under `ATRIUM_ALLOW_RISKY`
+- `sudo`, `rm -rf`, pipe-to-shell, `git push`, `ssh`, disk operations, cloud CLI
+  mutations, `cd` out of the sandbox
 
-**1. Server-to-Server OAuth app** (Zoom Marketplace → Develop → Build App)
+Denial is not fatal — the agent is told why and routes around it. Observed live:
+an agent tried to write `$HOME/out.txt`, was blocked, ran `pwd`, and rewrote into
+its workspace.
 
-Scopes: `imchat:bot`, `chat_message:write`, and ideally `chat_message:read:admin`
-(without it the bot only sees messages that @mention it).
+## Connectors
 
-Record `ZOOM_ACCOUNT_ID`, `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET`.
+`ATRIUM_CONNECTORS=github,slack,notion` attaches MCP servers to agent sessions.
+Unconfigured ones are skipped with a reason; a missing Slack token never stalls a
+meeting.
 
-**2. Add the Chatbot feature**, record its JID as `ZOOM_BOT_JID`.
+| Connector | Auth | Works headless |
+|---|---|---|
+| GitHub | static PAT | yes |
+| Slack | bot token | yes |
+| Notion | integration token | yes |
+| Jira | API token (`uvx`) | yes |
+| Google Workspace | OAuth client secrets | after one interactive sign-in |
+| Linear | OAuth only | needs `npx -y mcp-remote https://mcp.linear.app/mcp` first |
 
-**3. Tunnel** — one public HTTPS origin serves webhooks, panel and artifact images:
+The obvious `@modelcontextprotocol/server-{slack,github,gdrive}` packages are all
+deprecated and are deliberately not used.
+
+## Running on a real Zoom call
+
+Two things have to be true: Atrium must be able to **hear** the meeting (RTMS),
+and it must be able to **write** into it (a Zoom App panel). The panel is not
+optional — Zoom's REST API cannot post into a live meeting's chat, and the RTMS
+Python SDK exposes no way to *read* in-meeting chat either, so the panel
+composer is the only typed input path.
+
+**1. One public HTTPS origin.** It serves the panel, the webhook and artifact
+images, so Zoom must reach it.
 
 ```bash
-cloudflared tunnel --url http://localhost:8080     # or: ngrok http 8080
+cloudflared tunnel --url http://localhost:8080
 ```
 
-Set `ATRIUM_PUBLIC_URL` to the HTTPS URL it prints.
+Set `ATRIUM_PUBLIC_URL` to the URL it prints. Prefer a named tunnel with a stable
+hostname — otherwise every restart means redoing the Marketplace config.
 
-**4. Event subscription** → `https://<tunnel>/webhook/zoom`, subscribe to
-`chat_message.sent`. Put the app's Secret Token in `ZM_RTMS_WEBHOOK_SECRET`.
+**2. Marketplace app** (Develop → Build App → General app):
 
-Zoom's `endpoint.url_validation` handshake is already implemented, so it should
-validate immediately. The endpoint always returns 200 — Zoom disables endpoints that
-repeatedly error.
+- **Scopes**: `zoomapp:inmeeting`, plus RTMS media scopes —
+  `meeting:read:meeting_transcript` at minimum.
+- **OAuth**: set a redirect URL of `https://<tunnel>/oauth/redirect` and add the
+  tunnel host to the OAuth allow list. Both are required fields; the app is
+  served at that route.
+- **Surface → Home URL**: `https://<tunnel>/`, In-meeting surface enabled.
+- **Domain allow list**: `appssdk.zoom.us` **and** your tunnel host. This is a
+  separate content blocker from CSP; getting CSP right is not enough.
+- **Add APIs**: every capability the panel declares must be listed here *and* in
+  `zoomSdk.config` or it fails at call time with error 40316 —
+  `getRunningContext`, `getMeetingUUID`, `getUserContext`, `sendMessageToChat`,
+  `startRTMS`, `stopRTMS`, `getRTMSStatus`, `onRTMSStatusChange`. The panel logs
+  `unsupportedApis` into its banner if you miss one.
+- **Event subscription** → `https://<tunnel>/webhook/zoom`, subscribed to RTMS
+  Started/Stopped/Interrupted. Put the app's Secret Token in
+  `ZM_RTMS_WEBHOOK_SECRET`.
+- **Developer Pack credits** are still required for RTMS in 2026, and account- or
+  group-level RTMS enablement is a separate admin toggle from the scopes. That
+  toggle is the usual blocker.
 
-**5. Enable continuous meeting chat** on the meeting you will demo.
+**3. Client versions.** `sendMessageToChat` needs Zoom desktop 6.2.5+,
+`onRTMSStatusChange` 6.5.10+. All of it is **desktop only** — the web client and
+mobile cannot post to chat or control RTMS.
 
-**6. Run it**
+**4. Install it.** Unpublished apps cannot be added from inside a meeting.
+Install from the Marketplace web portal, then share the deep link:
+`https://marketplace.zoom.us/zoomapp/{CLIENT_ID}/context/meeting/target/launch/deeplink`
 
-```bash
-cp .env.example .env    # fill in the values above
-PYTHONPATH=src python -m atrium
-```
+**5. Check it.** `curl https://<tunnel>/healthz` reports the live backend, RTMS
+stream count and connected panels. In the meeting, confirm the log line
+`panel connected for space <uuid>` shows a real meeting UUID and not `dev-space`
+— `dev-space` means `getMeetingUUID()` failed and nothing downstream will route.
 
-Startup validates your models and warns loudly if credentials are missing. Then get on a
-call with a collaborator, type a request in the meeting chat, and watch the proposal and
-result come back.
+### Team Chat (optional)
 
-## Path A runbook — voice (adds to Path B)
-
-Same app, plus:
-
-- **RTMS scopes**, **developer credits** (Zoom Developer Pack), and **account- or
-  group-level RTMS enablement** — the admin toggle is separate from the scopes and is
-  the usual blocker.
-- Record `ZM_RTMS_CLIENT`, `ZM_RTMS_SECRET`.
-- Subscribe to `meeting.rtms_started` / `meeting.rtms_stopped`.
-
-RTMS streams transcript, in-meeting chat and screenshare over a WebSocket **without a bot
-joining the call**, per speaker. No Whisper, no recording bot.
+Only needed for results that outlive the call. It must be a **General app with
+Chat enabled**, not Server-to-Server — an S2S app cannot hold `imchat:bot` at all
+and every send fails with error 7010. It has its own Secret Token, so set
+`ZOOM_TEAMCHAT_WEBHOOK_SECRET`; the webhook endpoint accepts either app's
+signature.
 
 ## Configuration
 
-See [`.env.example`](.env.example). Nothing is required for replay mode. The knobs that
-change behaviour most:
+See [`.env.example`](.env.example). Nothing is required for replay mode. The
+knobs that change behaviour most:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ATRIUM_VETO_SECONDS` | 30 | Countdown before a proposal auto-runs. Lower = more magic, higher = more control. |
-| `ATRIUM_QUIET_SECONDS` | 8 | Detect after this much silence... |
-| `ATRIUM_MAX_EVENTS` | 25 | ...or this many unanalyzed events, whichever first. |
-| `ATRIUM_MIN_CONFIDENCE` | 0.6 | Drop weaker action items without proposing. |
-| `ATRIUM_MAX_CONCURRENT_TASKS` | 3 | Extra requests queue rather than being dropped. |
-| `ATRIUM_TASK_BUDGET_SECONDS` | 900 | Wall-clock kill switch per task. |
+| `ATRIUM_WAKE_WORDS` | `atrium` | Comma-separated. Saying one skips the debounce and the extractor. |
+| `ATRIUM_AMBIENT` | `true` | Act on requests nobody addressed. `false` makes false positives impossible. |
+| `ATRIUM_AUTORUN_CONFIDENCE` | `0.85` | Overheard items below this are offered, not run. |
+| `ATRIUM_VETO_SECONDS` | `8` | Countdown before an overheard item runs. Addressed ones never wait. |
+| `ATRIUM_WARM_POOL_SIZE` | `1` | Pre-connected agent sessions. Removes cold start from the deliverable path. |
+| `ATRIUM_ENFORCE_GUARD` | `true` | Whether the sandbox policy denies or merely logs. |
+| `ATRIUM_MAX_CONCURRENT_TASKS` | `3` | Extra requests queue; they are never dropped. |
 
-`COPILOT_GITHUB_TOKEN` runs agents as a fixed service account; without it, agents use the
-host's `copilot` CLI login.
+## Layout
 
-## Design notes
+```
+detect/triage.py     local classification — the gate in front of every model call
+respond.py           the answer path, and the escalation contract
+orchestrator.py      routing policy: addressed vs overheard, four paths
+agent/backends/      the SDK seam: claude, copilot, local
+agent/guard.py       what an agent may do
+agent/connectors.py  MCP connector registry
+surfaces/panel.py    WebSocket hub: leader election, replay marking
+web/static/          the panel itself
+```
 
-**Why three surfaces.** No single Zoom surface can do the whole loop:
+## Known limits
 
-- **RTMS** reads live transcript, chat and screenshare without joining the call
-- **The Zoom App panel** is the *only* way to write into live in-meeting chat — the REST
-  API cannot. The call is `zoomSdk.sendMessageToChat({message})`; note that
-  `sendChatMessage`, which is widely cited, **does not exist**
-- **Team Chat REST** gives results a persistent home after the call ends
-
-**Propose, then act.** Agents announce and start on a timer rather than waiting for
-approval. Asking permission recreates the problem — someone has to notice and respond.
-The veto window keeps a human able to stop it without requiring anyone to act.
-
-**Agents are participants.** They get four conversation-native tools — `share_artifact`,
-`post_update`, `ask_team`, `search_conversation` — so a blocked agent asks the room
-instead of failing silently.
-
-## Gotchas
-
-- `sendMessageToChat`, **not** `sendChatMessage`
-- Set `TranscriptParams.src_language = ENGLISH` or auto-detect adds ~30s before any text
-- RTMS callbacks run on native poll threads — only ever call `bus.publish_threadsafe()`
-- macOS can set `UF_HIDDEN` on `site-packages/*.pth`, which CPython then silently skips;
-  hence `pythonpath = ["src"]` in `pyproject.toml` and `PYTHONPATH=src` for direct runs
+- **In-meeting chat cannot be read.** It exists in the RTMS wire protocol but the
+  Python SDK exposes no chat callback. Typed requests come through the panel
+  composer.
+- **Breakout rooms.** `getMeetingUUID()` returns the *breakout* UUID, which RTMS
+  does not publish to. The panel sends `parentUuid` but routing does not yet use
+  it.
+- **Deskshare frames** are captured but not yet passed to the answer path, so
+  "what's on my screen?" does not work.
+- **Task resume across restarts.** Session ids are persisted but nothing picks a
+  task back up after the daemon dies.
 
 ## Collaborators
 

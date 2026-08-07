@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 import pytest
+from tests.test_panel import FakeSocket
 
 from atrium.agent.backends.local import LocalBackend
 from atrium.bus import EventBus
@@ -22,7 +23,6 @@ from atrium.orchestrator import Orchestrator
 from atrium.settings import Settings
 from atrium.store import Store
 from atrium.surfaces.panel import PanelHub, PanelSurface
-from tests.test_panel import FakeSocket
 
 
 class Harness:
@@ -205,7 +205,8 @@ async def test_requests_past_the_cap_are_queued_not_dropped(h: Harness):
     slow = asyncio.Event()
 
     async def blocking_run(*args, **kwargs):
-        from atrium.agent.backends.base import AgentEvent, EventKind as EK
+        from atrium.agent.backends.base import AgentEvent
+        from atrium.agent.backends.base import EventKind as EK
 
         yield AgentEvent(EK.STARTED, meta={"workspace": str(kwargs["workspace"])})
         await slow.wait()

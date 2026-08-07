@@ -29,8 +29,12 @@ from aiohttp import web
 from dotenv import load_dotenv
 
 # Export .env into os.environ so the RTMS SDK can read ZM_RTMS_*.
-# override=True so a stale shell export cannot silently beat .env.
-load_dotenv(override=True)
+#
+# override=False (the default) so an explicit shell variable wins, which is what
+# `ATRIUM_PORT=9000 python -m atrium` obviously ought to do. The risk this trades
+# against — a stale export silently beating .env — is covered by the startup
+# banner, which prints the settings actually in effect.
+load_dotenv(override=False)
 
 from .agent.backends import BackendUnavailable, build_backend  # noqa: E402
 from .bus import EventBus  # noqa: E402
@@ -73,6 +77,7 @@ def _banner(settings, backend_name: str) -> None:
         f"wake words     : {', '.join(settings.wake_words)}",
         f"ambient        : {'on' if settings.ambient else 'off (addressed requests only)'}",
         f"guard          : {'enforcing' if settings.enforce_guard else 'OFF — agents unsandboxed'}",
+        f"listening on   : {settings.host}:{settings.port}",
         f"public url     : {settings.public_url}",
         f"RTMS (listen)  : {'configured' if settings.rtms_enabled else 'NOT configured'}",
         f"Team Chat      : {'configured' if settings.team_chat_enabled else 'not configured'}",

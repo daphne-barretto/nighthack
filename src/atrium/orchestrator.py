@@ -49,12 +49,14 @@ from .models import (
     Artifact,
     ConversationEvent,
     DeskshareFrame,
-    EventKind as ConvKind,
     Source,
     Space,
     Task,
     TaskStatus,
     now_ms,
+)
+from .models import (
+    EventKind as ConvKind,
 )
 from .respond import Responder
 from .settings import Settings, get_settings

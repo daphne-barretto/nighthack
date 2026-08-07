@@ -28,3 +28,7 @@ venv/
 # Atrium runtime state
 *.db
 workspaces/
+
+# Scratch space for pre-warmed agent sessions
+workspaces/_pool/
+scripts/bench_latency_results.json
