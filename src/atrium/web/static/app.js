@@ -125,6 +125,15 @@ const CAPABILITIES = [
   'onRTMSStatusChange',
 ];
 
+/** Reject after `ms` if `promise` has not settled. */
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_resolve, reject) =>
+      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)),
+  ]);
+}
+
 async function initZoom() {
   if (typeof zoomSdk === 'undefined') {
     banner('Browser preview — Zoom not detected. Chat posting will offer a copy button.');
@@ -132,7 +141,13 @@ async function initZoom() {
     return;
   }
   try {
-    const cfg = await zoomSdk.config({ capabilities: CAPABILITIES, version: '0.16.0' });
+    // Bounded twice over: the SDK's own timeout, plus a race, because a wedged
+    // Zoom client has been observed ignoring the former and never settling.
+    const cfg = await withTimeout(
+      zoomSdk.config({ capabilities: CAPABILITIES, version: '0.16.0', timeout: 8000 }),
+      10000,
+      'zoomSdk.config',
+    );
     state.zoom = true;
 
     // A capability missing from the Marketplace app does NOT fail config() —
@@ -632,8 +647,24 @@ function wireChrome() {
 (async () => {
   wireChrome();
   setStatus('offline');
-  // Zoom init must not be able to prevent the socket from opening: a panel with
-  // no server connection shows nothing at all, which is the worst failure mode.
-  try { await initZoom(); } catch (err) { console.error('Zoom init failed', err); }
+
+  // Connect to the server FIRST, before touching the Zoom SDK.
+  //
+  // These are independent, and the ordering matters more than it looks:
+  // `zoomSdk.config()` can hang forever inside the real Zoom client rather than
+  // rejecting, and an `await` on a promise that never settles is not something
+  // try/catch can save you from. Awaiting it here meant the WebSocket was never
+  // even attempted — the panel rendered, said "Not connected", and retried
+  // nothing, because the line that opens the socket had not run yet.
   connect();
+
+  // Now Zoom, on its own time and unable to block anything above.
+  initZoom().catch((err) => {
+    console.error('Zoom init failed', err);
+    // Leaving the pill on its initial "Connecting…" would imply work still in
+    // progress. Say plainly that the Zoom half gave up; the server half is fine.
+    el['power-label'].textContent = 'Zoom n/a';
+    el['btn-power'].disabled = true;
+    banner(`Zoom features unavailable (${err.message}) — typing still works.`);
+  });
 })();
