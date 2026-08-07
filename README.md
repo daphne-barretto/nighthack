@@ -38,8 +38,17 @@ CLI (`claude auth`). No API key, no Zoom account.
 ```bash
 uv venv --python 3.12
 uv pip install -e ".[dev,zoom]"
-PYTHONPATH=src python -m atrium --replay samples/meeting_transcript.jsonl --speed 20
+./scripts/run.sh --foreground --replay samples/meeting_transcript.jsonl --speed 20
 ```
+
+Use `scripts/run.sh` rather than calling Python directly. On macOS the editable
+install is not trustworthy: the OS re-applies `UF_HIDDEN` to the `.pth` file in
+site-packages, CPython silently skips hidden `.pth` files, and `python -m atrium`
+then dies with *"No module named atrium"* on a machine where `pip show atrium`
+happily reports it installed. The script exports `PYTHONPATH=src` (which does not
+depend on the `.pth`), refuses to start when something already holds the port,
+and waits for `/healthz` to answer before claiming success — so a dead daemon
+cannot hide behind a stale one.
 
 Open <http://localhost:8080>. Type into the composer at the bottom — that is the
 same path a spoken request takes, minus Zoom.
