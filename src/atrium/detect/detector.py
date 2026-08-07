@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -263,9 +264,12 @@ class ActionItemDetector:
         self._windows: dict[str, ConversationWindow] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._quiet_tasks: dict[str, asyncio.Task] = {}
+# Lazily created only when the real Copilot path is used.
         # Injected pre-warmed client, or lazily created on first real extraction.
         self._client: CopilotClient | None = client
         self._owns_client = client is None
+        self._session: object | None = None
+        self._session_lock = asyncio.Lock()
 
     async def offer(self, event: ConversationEvent) -> list[ActionItem]:
         """Feed one event; returns any new ActionItems detected (may be empty).
@@ -390,6 +394,12 @@ class ActionItemDetector:
         for task in list(self._quiet_tasks.values()):
             task.cancel()
         self._quiet_tasks.clear()
+        if self._session is not None:
+            try:
+                await self._session.disconnect()
+            except Exception:
+                log.exception("error disconnecting detector session")
+            self._session = None
         if self._client is not None and self._owns_client:
             try:
                 await self._client.stop()
@@ -401,36 +411,48 @@ class ActionItemDetector:
     # Real (Copilot-backed) extraction — only used when extract_fn is None
     # ------------------------------------------------------------------
 
+    async def _ensure_session(self):
+        if self._client is None:
+            client = CopilotClient(**self._settings.copilot_auth_kwargs())
+            await client.start()
+            self._client = client
+        if self._session is not None:
+            return self._session
+        self._session = await self._client.create_session(
+            model=self._settings.detector_model,
+            on_permission_request=PermissionHandler.approve_all,
+            system_message={"mode": "replace", "content": _SYSTEM_PROMPT},
+            # Detection is a pure text-in/JSON-out classification. Giving it
+            # tools or repo context made it slow (~37s) and wrong — it went
+            # exploring instead of answering.
+            available_tools=[],
+            skip_custom_instructions=True,
+            skip_embedding_retrieval=True,
+            enable_config_discovery=False,
+        )
+        return self._session
+
     async def _real_extract(self, transcript: str) -> str:
         # Bound the setup phase: a wedged runtime download or an unavailable
         # model would otherwise stall the whole detection loop silently.
-        async with asyncio.timeout(_SETUP_TIMEOUT_S):
-            if self._client is None:
-                client = CopilotClient(**self._settings.copilot_auth_kwargs())
-                await client.start()
-                self._client = client
-
-            session = await self._client.create_session(
-                model=self._settings.detector_model,
-                on_permission_request=PermissionHandler.approve_all,
-                system_message={"mode": "replace", "content": _SYSTEM_PROMPT},
-                # Detection is a pure text-in/JSON-out classification. Giving it
-                # tools or repo context made it slow (~37s) and wrong — it went
-                # exploring instead of answering.
-                available_tools=[],
-                skip_custom_instructions=True,
-                skip_embedding_retrieval=True,
-                enable_config_discovery=False,
-            )
-        try:
-            event = await session.send_and_wait(transcript, timeout=60.0)
+        # Reuse one long-lived session — creating a fresh session per utterance
+        # was the dominant cost (~8-14s) in live meetings.
+        async with self._session_lock:
+            async with asyncio.timeout(_SETUP_TIMEOUT_S):
+                session = await self._ensure_session()
+            try:
+                event = await session.send_and_wait(transcript, timeout=30.0)
+            except Exception:
+                log.exception("detector session failed; recreating")
+                with contextlib.suppress(Exception):
+                    if self._session is not None:
+                        await self._session.disconnect()
+                self._session = None
+                async with asyncio.timeout(_SETUP_TIMEOUT_S):
+                    session = await self._ensure_session()
+                event = await session.send_and_wait(transcript, timeout=30.0)
             if event is None:
                 return ""
             if isinstance(event.data, AssistantMessageData):
                 return event.data.content or ""
             return ""
-        finally:
-            try:
-                await session.disconnect()
-            except Exception:
-                log.exception("error disconnecting Copilot session")

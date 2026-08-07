@@ -55,8 +55,8 @@ class Settings(BaseSettings):
     db_path: Path = Field(default=REPO_ROOT / "atrium.db", alias="ATRIUM_DB_PATH")
 
     # --- Behaviour tuning ------------------------------------------------------
-    veto_seconds: int = Field(default=30, alias="ATRIUM_VETO_SECONDS")
-    quiet_seconds: float = Field(default=8.0, alias="ATRIUM_QUIET_SECONDS")
+    veto_seconds: int = Field(default=0, alias="ATRIUM_VETO_SECONDS")
+    quiet_seconds: float = Field(default=1.0, alias="ATRIUM_QUIET_SECONDS")
     max_events_before_detect: int = Field(default=25, alias="ATRIUM_MAX_EVENTS")
     window_size: int = Field(default=60, alias="ATRIUM_WINDOW_SIZE")
     min_confidence: float = Field(default=0.6, alias="ATRIUM_MIN_CONFIDENCE")

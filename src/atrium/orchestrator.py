@@ -318,7 +318,9 @@ class Orchestrator:
         if message_id:
             task.thread_id = await self._surface.create_thread(item.space_id, message_id)
 
-        await self._run_countdown(state, message_id, seconds)
+        # Zero veto = start immediately. Never enter the countdown wait loop.
+        if seconds > 0:
+            await self._run_countdown(state, message_id, seconds)
 
         if state.veto.is_set():
             task.status = TaskStatus.CANCELLED
@@ -338,13 +340,16 @@ class Orchestrator:
         self._runner.spawn(state.task, _Bridge(self, state))
 
     async def _run_countdown(self, state: _TaskState, message_id: str | None, seconds: int) -> None:
+        if seconds <= 0:
+            return
         deadline = time.monotonic() + seconds
         while not state.veto.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
+            # Tick once per second (not every 5s) so short veto windows stay snappy.
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(state.veto.wait(), timeout=min(5.0, remaining))
+                await asyncio.wait_for(state.veto.wait(), timeout=min(1.0, remaining))
             if state.veto.is_set() or not message_id:
                 continue
             with contextlib.suppress(Exception):

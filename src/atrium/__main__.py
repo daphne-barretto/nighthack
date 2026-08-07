@@ -24,7 +24,8 @@ from copilot import CopilotClient
 from dotenv import load_dotenv
 
 # Export .env into os.environ so Copilot / RTMS SDKs can read COPILOT_* and ZM_RTMS_*.
-load_dotenv()
+# override=True so a stale shell export of ATRIUM_MODEL etc. cannot silently beat .env.
+load_dotenv(override=True)
 
 from .agent.runner import AgentRunner
 from .bus import EventBus

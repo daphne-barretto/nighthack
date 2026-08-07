@@ -179,8 +179,13 @@ class AgentRunner:
                 streaming=True,
                 tools=build_tools(ctx),
                 system_message={"mode": "append", "content": SYSTEM_APPENDIX},
-                memory={"enabled": True},
-                infinite_sessions={"enabled": True},
+                # Keep the session lean: memory + infinite sessions + repo discovery
+                # add seconds of startup for no benefit on short meeting tasks.
+                memory={"enabled": False},
+                infinite_sessions={"enabled": False},
+                skip_custom_instructions=True,
+                skip_embedding_retrieval=True,
+                enable_config_discovery=False,
                 on_permission_request=self._permission_handler(task, bridge, workspace),
                 on_user_input_request=self._user_input_handler(task, bridge),
                 on_event=on_event,
