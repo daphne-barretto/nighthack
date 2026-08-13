@@ -131,6 +131,10 @@ class Orchestrator:
 
         self._spaces: dict[str, _SpaceState] = {}
         self._workers: set[asyncio.Task] = set()
+        # Spaces whose meeting has ended. A tombstone, so a late-firing countdown
+        # or a task's cleanup cannot resurrect a dead meeting's state.
+        self._ended: set[str] = set()
+        self._stopping = False
 
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -144,6 +148,9 @@ class Orchestrator:
         log.info("orchestrator started (backend=%s)", self._backend.name)
 
     async def stop(self) -> None:
+        # Set first, so a task's finally (which calls _drain_queue) cannot spawn
+        # fresh work while we are tearing down.
+        self._stopping = True
         for worker in list(self._workers):
             worker.cancel()
         for worker in list(self._workers):
@@ -360,15 +367,13 @@ class Orchestrator:
     # ── the deliverable path ─────────────────────────────────────────────────
 
     async def _do_task(self, space_id: str, brief: str, *, title: str) -> str | None:
-        state = self._state(space_id)
-        if len(state.running) >= self._settings.max_concurrent_tasks:
-            # Never silently drop a request: in a busy meeting several land at
-            # once and discarding the later ones is invisible to the humans.
-            state.queued.append((brief, Mode.DELIVERABLE))
-            await self._panel.notice(
-                space_id, f"Queued — {len(state.queued)} waiting for a free agent.", "info"
-            )
+        # Refuse to start work in a space that has ended. _run_task's finally
+        # calls _drain_queue and note_said, and stop()/end_space cancellation
+        # unwinds through here; without this guard a cancelled task could spawn a
+        # fresh agent run that nothing tracks or cancels.
+        if space_id in self._ended:
             return None
+        state = self._state(space_id)
 
         task = Task(
             space_id=space_id,
@@ -377,7 +382,24 @@ class Orchestrator:
             brief=brief,
             status=TaskStatus.RUNNING,
         )
-        await self._store.save_task(task)
+        # Reserve the slot SYNCHRONOUSLY, before any await, so two requests
+        # arriving together cannot both pass the capacity check and overshoot the
+        # concurrency cap (which bounds backend cost and warm-pool slots).
+        if len(state.running) >= self._settings.max_concurrent_tasks:
+            # Never silently drop a request: in a busy meeting several land at
+            # once and discarding the later ones is invisible to the humans.
+            state.queued.append((brief, Mode.DELIVERABLE))
+            await self._panel.notice(
+                space_id, f"Queued — {len(state.queued)} waiting for a free agent.", "info"
+            )
+            return None
+        state.running[task.id] = None  # placeholder holds the slot across the await
+
+        try:
+            await self._store.save_task(task)
+        except Exception:
+            state.running.pop(task.id, None)
+            raise
         handle = self._spawn(self._run_task(task), name=f"task-{task.id}")
         state.running[task.id] = handle
         return task.id
@@ -520,6 +542,10 @@ class Orchestrator:
             await self._drain_queue(task.space_id)
 
     async def _drain_queue(self, space_id: str) -> None:
+        # Called from _run_task's finally, which also runs during shutdown and
+        # meeting-end cancellation — never promote queued work in those cases.
+        if self._stopping or space_id in self._ended:
+            return
         state = self._state(space_id)
         while state.queued and len(state.running) < self._settings.max_concurrent_tasks:
             brief, _mode = state.queued.popleft()
@@ -724,15 +750,33 @@ class Orchestrator:
         return await self._store.tasks_for_space(space_id)
 
     def end_space(self, space_id: str) -> None:
-        """A meeting ended: cancel its work and release its state."""
+        """A meeting ended: cancel its work and release all of its state."""
+        # Tombstone first: blocks _do_task and _drain_queue from resurrecting the
+        # space via a late countdown or a cancelled task's cleanup.
+        self._ended.add(space_id)
+        # Detector timers/windows/locks for this space (a quiet timer armed by the
+        # last utterance would otherwise fire seconds after the meeting ended).
+        with contextlib.suppress(Exception):
+            self._detector.forget_space(space_id)
+
         state = self._spaces.pop(space_id, None)
         if state is None:
             return
+        # Wake any in-flight proposal countdowns so they exit as cancelled rather
+        # than expiring later and starting an agent in a dead space.
+        for proposal in state.proposals.values():
+            proposal.resolve("cancel")
         for handle in state.running.values():
-            handle.cancel()
+            if handle is not None:
+                handle.cancel()
         for future in state.pending_questions.values():
             if not future.done():
                 future.cancel()
+
+        # Keep the tombstone set from growing without bound across a long-lived
+        # daemon that serves many meetings.
+        if len(self._ended) > 512:
+            self._ended = set(list(self._ended)[-256:])
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────

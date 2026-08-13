@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -324,6 +325,35 @@ async def test_confidence_filter(store):
     assert result == []
 
 
+async def _collector(detector: ActionItemDetector) -> list:
+    """Capture items the detector delivers via its deferred _on_detected path.
+
+    The event-cap path is no longer synchronous — it fires the same deferred
+    task the quiet timer uses (so a 45s extraction can never stall the bus
+    consumer), and delivers through _on_detected. Tests collect from there.
+    """
+    detected: list = []
+
+    async def on_detected(items):
+        detected.extend(items)
+
+    detector._on_detected = on_detected
+    return detected
+
+
+async def _settle(rounds: int = 30) -> None:
+    for _ in range(rounds):
+        await asyncio.sleep(0.02)
+        if not [
+            t
+            for t in asyncio.all_tasks()
+            if t is not asyncio.current_task()
+            and not t.done()
+            and t.get_name().startswith("detect-quiet-")
+        ]:
+            return
+
+
 async def test_dedupe_same_item_twice(store):
     """Offering an equivalent action item in a second cycle returns nothing."""
     call_count = 0
@@ -334,24 +364,26 @@ async def test_dedupe_same_item_twice(store):
         return _GOOD_JSON
 
     detector = ActionItemDetector(store=store, extract_fn=stub)
+    detected = await _collector(detector)
     settings = get_settings()
     space = "space_dedupe"
 
     # First cycle: fill up max_events
-    result1: list = []
     for i in range(settings.max_events_before_detect):
-        result1 = await detector.offer(
+        await detector.offer(
             _event(f"Please generate a chart of Q3 sales by region, iteration {i}", space_id=space)
         )
-    assert len(result1) == 1, "first cycle should return one item"
+    await _settle()
+    assert len(detected) == 1, "first cycle should deliver one item"
 
+    detected.clear()
     # Second cycle: same stub returns the same item — dedupe must suppress it
-    result2: list = []
     for i in range(settings.max_events_before_detect):
-        result2 = await detector.offer(
+        await detector.offer(
             _event(f"Another Q3 chart request round {i}", space_id=space)
         )
-    assert result2 == [], "second cycle must be suppressed by dedupe"
+    await _settle()
+    assert detected == [], "second cycle must be suppressed by dedupe"
     assert call_count == 2
 
 
@@ -377,20 +409,21 @@ async def test_full_happy_path(store):
         return _GOOD_JSON
 
     detector = ActionItemDetector(store=store, extract_fn=stub)
+    detected = await _collector(detector)
     settings = get_settings()
     space = "space_happy"
 
-    result: list = []
     for i in range(settings.max_events_before_detect):
-        result = await detector.offer(
+        await detector.offer(
             _event(
                 f"Can you please create a chart from the Q3 sales data in data/sales_q3.csv {i}",
                 space_id=space,
             )
         )
+    await _settle()
 
-    assert len(result) == 1
-    item = result[0]
+    assert len(detected) == 1
+    item = detected[0]
     assert item.title == "Create Q3 sales chart"
     assert item.space_id == space
     assert item.confidence == 0.9
@@ -421,19 +454,17 @@ async def test_concurrent_space_isolation(store):
         )
 
     detector = ActionItemDetector(store=store, extract_fn=stub)
+    detected = await _collector(detector)
     settings = get_settings()
 
-    results_a: list = []
-    results_b: list = []
     for i in range(settings.max_events_before_detect):
-        results_a = await detector.offer(
+        await detector.offer(
             _event(f"spaceA update the config file with new credentials {i}", space_id="spaceA")
         )
-        results_b = await detector.offer(
+        await detector.offer(
             _event(f"spaceB run the test suite and fix failures {i}", space_id="spaceB")
         )
+    await _settle()
 
-    assert len(results_a) == 1
-    assert len(results_b) == 1
-    assert results_a[0].space_id == "spaceA"
-    assert results_b[0].space_id == "spaceB"
+    spaces = {item.space_id for item in detected}
+    assert spaces == {"spaceA", "spaceB"}, f"expected both spaces, got {spaces}"

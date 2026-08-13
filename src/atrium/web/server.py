@@ -187,12 +187,15 @@ async def _zoom_webhook(request: web.Request) -> web.Response:
 
     event = str(payload.get("event", ""))
     settings: Settings = request.app["settings"]
-
-    if event == "endpoint.url_validation":
-        return _url_validation(payload, settings)
-
     timestamp = request.headers.get("x-zm-request-timestamp", "")
     signature = request.headers.get("x-zm-signature", "")
+
+    if event == "endpoint.url_validation":
+        # Answer with the secret of the app that actually sent this. Zoom sends
+        # the same handshake for every app it fronts, so a fixed choice fails
+        # validation for the second app in a two-app (RTMS + chatbot) setup.
+        return _url_validation(payload, settings, body, timestamp, signature)
+
     if not _verify(settings, body, timestamp, signature):
         log.warning("rejected zoom webhook with bad signature: %s", event)
         return web.json_response({"error": "bad signature"}, status=401)
@@ -239,15 +242,34 @@ def _verify(settings: Settings, body: bytes, timestamp: str, signature: str) -> 
     return False
 
 
-def _url_validation(payload: dict, settings: Settings) -> web.Response:
-    """Answer Zoom's handshake with whichever secret produces a valid response.
+def _url_validation(
+    payload: dict, settings: Settings, body: bytes, timestamp: str, signature: str
+) -> web.Response:
+    """Answer Zoom's handshake with the secret of the app that sent it.
 
-    Zoom sends the same handshake for every app, so try each configured secret;
-    the app being validated is the one whose token matches.
+    Zoom signs the handshake with the app's own Secret Token, so the app can be
+    identified by which secret reproduces ``x-zm-signature``. Answering with the
+    wrong app's secret makes Zoom reject the endpoint — which is exactly how the
+    chatbot app in a two-app deployment could never be validated when this always
+    used the RTMS secret.
     """
     token = str(payload.get("payload", {}).get("plainToken", ""))
-    secret = settings.zm_rtms_webhook_secret or settings.teamchat_webhook_secret
-    encrypted = hmac.new(secret.encode(), token.encode(), hashlib.sha256).hexdigest()
+    secrets = [
+        s
+        for s in (settings.zm_rtms_webhook_secret, settings.teamchat_webhook_secret)
+        if s
+    ]
+
+    chosen = secrets[0] if secrets else ""
+    if signature and len(secrets) > 1:
+        message = b"v0:" + timestamp.encode() + b":" + body
+        for secret in secrets:
+            expected = "v0=" + hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(expected, signature):
+                chosen = secret
+                break
+
+    encrypted = hmac.new(chosen.encode(), token.encode(), hashlib.sha256).hexdigest()
     return web.json_response({"plainToken": token, "encryptedToken": encrypted})
 
 

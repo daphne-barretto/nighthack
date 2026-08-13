@@ -50,6 +50,11 @@ class PanelHub:
         # leads, and promotion on disconnect is unambiguous.
         self._sockets: dict[str, list[Any]] = {}
         self._replay: dict[str, collections.deque[dict[str, Any]]] = {}
+        # chat-frame ids the panel confirmed it actually posted to Zoom chat.
+        # Survives reconnects so a message completed while the leader's socket
+        # was down is re-offered (not falsely marked "already posted") to the
+        # panel that comes back — nothing is silently dropped.
+        self._acked: dict[str, set[str]] = {}
         self.on_action: ActionCallback | None = None
         self.on_ask: ActionCallback | None = None
 
@@ -89,9 +94,20 @@ class PanelHub:
         for index, ws in enumerate(sockets):
             await self._send(space_id, ws, {"type": "role", "leader": index == 0})
 
+    # Frame types that ask a panel to post something into the meeting chat.
+    _CHAT_FRAMES = frozenset({"chat", "answer", "task.done"})
+
     async def _replay_to(self, space_id: str, ws: Any) -> None:
+        acked = self._acked.get(space_id, set())
         for message in list(self._replay.get(space_id, ())):
-            await self._send(space_id, ws, {**message, "replay": True})
+            frame = {**message, "replay": True}
+            # For a chat-posting frame, tell the panel whether it was ever
+            # actually posted. Un-acked means it was produced while no leader was
+            # connected: the reconnecting leader should post it now, not render a
+            # false "already posted" receipt.
+            if message.get("type") in self._CHAT_FRAMES and message.get("postToChat", True):
+                frame["postedAlready"] = message.get("id", "") in acked
+            await self._send(space_id, ws, frame)
 
     # ── Broadcast ────────────────────────────────────────────────────────────
 
@@ -124,6 +140,7 @@ class PanelHub:
     def forget(self, space_id: str) -> None:
         """Drop buffered history — called when a meeting ends."""
         self._replay.pop(space_id, None)
+        self._acked.pop(space_id, None)
 
     # ── Inbound ──────────────────────────────────────────────────────────────
 
@@ -149,7 +166,11 @@ class PanelHub:
             except Exception:
                 log.exception("panel action handler raised")
         elif kind == "chat.ack":
-            if not data.get("ok"):
+            if data.get("ok"):
+                # Record the successful post so a reconnecting panel does not
+                # re-post it (and so its receipt reads truthfully).
+                self._acked.setdefault(space_id, set()).add(str(data.get("id") or ""))
+            else:
                 log.warning(
                     "panel could not post to meeting chat (%s): %s",
                     space_id,
@@ -164,6 +185,7 @@ class PanelSurface(Surface):
 
     def __init__(self, hub: PanelHub) -> None:
         self._hub = hub
+        self._chat_seq = 0
 
     async def _emit(self, space_id: str, message: dict[str, Any]) -> None:
         try:
@@ -415,10 +437,17 @@ class PanelSurface(Surface):
         )
 
     async def send_chat_message(self, space_id: str, message: str) -> None:
-        """Ask the leader panel to post *message* verbatim into meeting chat."""
+        """Ask the leader panel to post *message* verbatim into meeting chat.
+
+        The frame id must be unique per request, not derived from the message
+        text: two identical echoes ("post 'on my way'") would otherwise collide
+        on one id and the panel's dedupe would drop the second. (Text hashes are
+        also per-process-random under PYTHONHASHSEED, which broke ack matching.)
+        """
+        self._chat_seq += 1
         await self._emit(
             space_id,
-            {"type": "chat", "id": f"chat-{abs(hash(message)) % 10**10}", "message": message},
+            {"type": "chat", "id": f"chat-{self._chat_seq}", "message": message},
         )
 
     async def create_thread(self, space_id: str, root_message_id: str) -> str | None:

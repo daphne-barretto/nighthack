@@ -32,6 +32,7 @@ const RECONNECT_MAX_MS = 15000;
 
 const state = {
   ws: null,
+  connectedSpace: null,  // the space the live socket is actually bound to
   reconnectMs: 750,
   space: 'dev-space',
   parentUuid: null,
@@ -41,6 +42,7 @@ const state = {
   postedChatIds: new Set(),
   cards: new Map(),      // id -> {root, body, activity, ...}
   proposals: new Map(),  // id -> {total}
+  renderedIds: new Set(),// frame ids already turned into a card (reconnect dedupe)
   heardCount: 0,
 };
 
@@ -259,40 +261,103 @@ function paintPower(live) {
 
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${proto}//${location.host}/ws/panel?space=${encodeURIComponent(state.space)}`;
-  state.ws = new WebSocket(url);
+  const space = state.space;
+  state.connectedSpace = space;
+  const url = `${proto}//${location.host}/ws/panel?space=${encodeURIComponent(space)}`;
+  const ws = new WebSocket(url);
+  state.ws = ws;
 
-  state.ws.addEventListener('open', () => {
+  ws.addEventListener('open', () => {
     state.reconnectMs = 750;
     setStatus('listening');
     send({
       type: 'hello',
-      meetingUuid: state.space,
+      meetingUuid: space,
       parentUuid: state.parentUuid,
       userName: state.userName,
       zoom: state.zoom,
     });
   });
 
-  state.ws.addEventListener('message', (ev) => {
+  ws.addEventListener('message', (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     try { dispatch(msg); } catch (err) { console.error('panel render failed', msg, err); }
   });
 
-  state.ws.addEventListener('close', () => {
+  ws.addEventListener('close', () => {
+    // A rebind deliberately closes the old socket; don't let its close handler
+    // schedule a competing reconnect to the stale space.
+    if (state.ws !== ws) return;
     setStatus('offline');
     state.leader = false;
-    setTimeout(connect, state.reconnectMs);
+    setTimeout(() => { if (state.ws === ws) connect(); }, state.reconnectMs);
     state.reconnectMs = Math.min(state.reconnectMs * 2, RECONNECT_MAX_MS);
   });
 
-  state.ws.addEventListener('error', () => setStatus('offline'));
+  ws.addEventListener('error', () => setStatus('offline'));
+}
+
+/**
+ * Rebind the socket if the real meeting space differs from what we connected
+ * with. The socket is opened at boot (bound to 'dev-space') BEFORE the Zoom SDK
+ * resolves the real meeting UUID — that ordering is deliberate, because
+ * awaiting the SDK first once left the socket unopened forever. The cost is that
+ * a live meeting first subscribes to 'dev-space', which RTMS never publishes to,
+ * so without this the panel connects and then silently receives nothing.
+ */
+function rebindIfNeeded() {
+  if (state.space === state.connectedSpace) return;
+  console.info('rebinding panel socket', state.connectedSpace, '->', state.space);
+  // Reconnecting to a new space is a fresh conversation: drop rendered cards so
+  // the old space's feed does not bleed into the new one.
+  resetFeed();
+  const old = state.ws;
+  state.ws = null;               // detach the old socket's reconnect handler
+  if (old) { try { old.close(); } catch { /* already closing */ } }
+  connect();
+}
+
+function resetFeed() {
+  state.cards.clear();
+  state.proposals.clear();
+  state.postedChatIds.clear();
+  el.feed.innerHTML = '';
+  state.renderedIds = new Set();
 }
 
 // ── Dispatch ─────────────────────────────────────────────────────────────────
 
+// Card-producing frames carry an id. On reconnect the whole replay buffer is
+// re-sent, so the same id would render a second card without this guard.
+const _CARD_FRAMES = new Set([
+  'answer', 'task', 'task.done', 'artifact', 'proposal', 'suggestion',
+]);
+
+function alreadyRendered(msg) {
+  const id = msg.id || msg.taskId;
+  if (!id || !_CARD_FRAMES.has(msg.type)) return false;
+  const key = `${msg.type}:${id}`;
+  if (state.renderedIds.has(key)) return true;
+  state.renderedIds.add(key);
+  return false;
+}
+
+const _CHAT_POST_FRAMES = new Set(['chat', 'answer', 'task.done']);
+
 function dispatch(msg) {
+  if (alreadyRendered(msg)) {
+    // A duplicate card frame (e.g. same-session socket reconnect re-sending the
+    // replay buffer). Don't render a second card — but a chat-posting frame that
+    // was never acked must still be posted, so route it to the post path only.
+    // postToChat's own per-id guard prevents an actual double-post.
+    if (_CHAT_POST_FRAMES.has(msg.type)) {
+      const text = msg.message ?? msg.chatMessage ?? msg.text;
+      const wants = msg.type === 'chat' || msg.postToChat;
+      if (wants && text) postToChat(msg.id, text, null, msg.replay, msg.postedAlready);
+    }
+    return;
+  }
   switch (msg.type) {
     case 'role':          state.leader = !!msg.leader; break;
     case 'status':        onStatus(msg); break;
@@ -307,7 +372,7 @@ function dispatch(msg) {
     case 'countdown':     renderCountdown(msg); break;
     case 'suggestion':    renderSuggestion(msg); break;
     case 'question':      renderQuestion(msg); break;
-    case 'chat':          postToChat(msg.id, msg.message, null, msg.replay); break;
+    case 'chat':          renderChat(msg); break;
     default:              console.debug('unknown panel message', msg.type);
   }
 }
@@ -342,6 +407,18 @@ function shell(kind, label) {
   return { root, head };
 }
 
+function renderChat(msg) {
+  // An echo request ("post X in the chat"). Give it a visible card with a
+  // receipt, so if auto-posting is unavailable the copy-button fallback has
+  // somewhere to appear instead of the message vanishing with no trace.
+  const { root } = shell('answer', '💬 Chat');
+  root.appendChild(node('p', 'card-body is-answer', msg.message || ''));
+  const receipt = node('div', 'receipt');
+  root.appendChild(receipt);
+  addCard(root);
+  postToChat(msg.id, msg.message, receipt, msg.replay, msg.postedAlready);
+}
+
 function renderAnswer(msg) {
   const { root } = shell('answer', '💬 Answer');
   if (msg.question) root.appendChild(node('h3', 'card-title', msg.question));
@@ -351,7 +428,7 @@ function renderAnswer(msg) {
   root.appendChild(receipt);
   addCard(root);
 
-  if (msg.postToChat) postToChat(msg.id, msg.text, receipt, msg.replay);
+  if (msg.postToChat) postToChat(msg.id, msg.text, receipt, msg.replay, msg.postedAlready);
 }
 
 function renderTask(msg) {
@@ -399,15 +476,18 @@ function renderActivity(msg) {
 function renderTaskDone(msg) {
   const card = state.cards.get(msg.id);
   const failed = msg.status === 'failed' || msg.status === 'stopped';
-  const root = card ? card.root : shell(failed ? 'failed' : 'done', '✅ Done').root;
+  const label = failed ? '⚠️ Stopped' : '✅ Done';
+  // The fallback card (no live task card, e.g. a failure replayed to a fresh
+  // panel) must reflect the real status, not a hardcoded success label.
+  const root = card ? card.root : shell(failed ? 'failed' : 'done', label).root;
 
   if (card) {
     card.root.classList.remove('is-task');
     card.root.classList.add(failed ? 'is-failed' : 'is-done');
     if (card.spinner) card.spinner.remove();
     if (card.actions) card.actions.remove();
-    const label = card.root.querySelector('.card-head span');
-    if (label) label.textContent = failed ? '⚠️ Stopped' : '✅ Done';
+    const labelEl = card.root.querySelector('.card-head span');
+    if (labelEl) labelEl.textContent = label;
   }
 
   if (msg.summary) {
@@ -420,7 +500,7 @@ function renderTaskDone(msg) {
   else if (atBottom()) el.feed.scrollTop = el.feed.scrollHeight;
 
   if (msg.postToChat && msg.chatMessage) {
-    postToChat(msg.id, msg.chatMessage, receipt, msg.replay);
+    postToChat(msg.id, msg.chatMessage, receipt, msg.replay, msg.postedAlready);
   }
   state.cards.delete(msg.id);
 }
@@ -502,8 +582,21 @@ function renderProposal(msg) {
   actions.append(now, cancel);
   root.appendChild(actions);
 
-  state.proposals.set(msg.id, { total: Math.max(1, msg.seconds || 1), timer, fill, root });
+  state.proposals.set(msg.id, {
+    total: Math.max(1, msg.seconds || 1), timer, fill, root, actions, bar,
+  });
   addCard(root);
+}
+
+/** The countdown reached zero: the server is now starting the task. Stop
+ *  offering Cancel/Run-now on a decision that has already been made. */
+function expireProposal(id) {
+  const p = state.proposals.get(id);
+  if (!p) return;
+  state.proposals.delete(id);
+  p.timer.textContent = 'starting…';
+  if (p.bar) p.bar.remove();
+  if (p.actions) p.actions.remove();
 }
 
 function renderCountdown(msg) {
@@ -514,6 +607,8 @@ function renderCountdown(msg) {
   const pct = Math.max(0, Math.min(100, (left / p.total) * 100));
   p.fill.style.width = `${pct}%`;
   p.fill.classList.toggle('is-urgent', pct < 34);
+  // At zero the server proceeds to run it; the buttons no longer decide anything.
+  if (left <= 0) expireProposal(msg.id);
 }
 
 function renderSuggestion(msg) {
@@ -576,14 +671,24 @@ function renderQuestion(msg) {
 
 // ── Posting into the meeting chat ────────────────────────────────────────────
 
-async function postToChat(id, message, receipt, replay) {
+async function postToChat(id, message, receipt, replay, postedAlready) {
   if (!message) return;
 
-  // Catch-up traffic is for rendering only. Re-posting it is how a single
-  // dropped socket used to spam the meeting with its whole backlog.
+  // Replayed catch-up traffic. Re-posting ALL of it is how a dropped socket
+  // once spammed the meeting with its whole backlog — but a message the server
+  // says was never acked (produced while no leader was connected) genuinely was
+  // not posted, so the reconnecting leader should post it now.
   if (replay) {
-    if (receipt) { receipt.className = 'receipt'; receipt.textContent = 'already posted'; }
-    return;
+    if (postedAlready) {
+      if (receipt) { receipt.className = 'receipt is-ok'; receipt.textContent = '📤 posted to meeting chat'; }
+      return;
+    }
+    if (!state.leader) {
+      // Not our job to post, but never claim it was: offer recovery.
+      if (receipt) offerCopy(receipt, message, 'Not yet posted.');
+      return;
+    }
+    // Leader, and this was never posted — fall through and post it now.
   }
   // One post per message, and only from the elected leader.
   const key = id || message;
@@ -610,9 +715,13 @@ async function postToChat(id, message, receipt, replay) {
   }
 
   // Fall back to something the human can act on rather than losing the message.
-  if (!receipt) return;
+  if (receipt) offerCopy(receipt, message, 'Could not post automatically.');
+}
+
+/** Show a copy-to-clipboard recovery button so a message is never truly lost. */
+function offerCopy(receipt, message, note) {
   receipt.className = 'receipt is-warn';
-  receipt.textContent = 'Could not post automatically. ';
+  receipt.textContent = `${note} `;
   const copy = node('button', 'btn', 'Copy');
   copy.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(message); }
@@ -684,8 +793,9 @@ function wireChrome() {
   // nothing, because the line that opens the socket had not run yet.
   connect();
 
-  // Now Zoom, on its own time and unable to block anything above.
-  initZoom().catch((err) => {
+  // Now Zoom, on its own time and unable to block anything above. Once it
+  // resolves the real meeting UUID, rebind the socket from 'dev-space' to it.
+  initZoom().then(rebindIfNeeded).catch((err) => {
     console.error('Zoom init failed', err);
     // Leaving the pill on its initial "Connecting…" would imply work still in
     // progress. Say plainly that the Zoom half gave up; the server half is fine.

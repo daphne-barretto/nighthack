@@ -279,22 +279,32 @@ class ActionItemDetector:
             ConversationWindow(space_id, max_size=self._settings.window_size),
         )
         window.add(event)
-        self._arm_quiet_timer(space_id)
 
-        # Immediate path: long monologue hit the event cap.
-        if window.should_detect(
+        # Long monologue hit the event cap: extract now rather than waiting for a
+        # pause. But do it on the SAME deferred task the quiet timer uses, never
+        # inline — offer() runs inside the single bus consumer, and a 45s
+        # extraction there freezes all ingest, including direct "Atrium, …"
+        # requests. Firing immediately (delay 0) also routes the result through
+        # _on_detected; the previous inline return value was silently dropped by
+        # the orchestrator, so cap-detected items never reached a proposal.
+        capped = window.should_detect(
             quiet_seconds=self._settings.quiet_seconds,
             max_events=self._settings.max_events_before_detect,
-        ):
-            return await self._extract_locked(space_id)
+        )
+        self._arm_quiet_timer(space_id, delay=0.0 if capped else None)
         return []
 
-    def _arm_quiet_timer(self, space_id: str) -> None:
+    def _arm_quiet_timer(self, space_id: str, *, delay: float | None = None) -> None:
         prev = self._quiet_tasks.pop(space_id, None)
         if prev is not None:
             prev.cancel()
 
-        delay = max(0.1, float(self._settings.quiet_seconds))
+        # delay=0.0 is the event-cap path (extract asap); None means "after the
+        # configured quiet window".
+        if delay is None:
+            delay = max(0.1, float(self._settings.quiet_seconds))
+        else:
+            delay = max(0.0, delay)
 
         async def _fire() -> None:
             try:
@@ -337,8 +347,8 @@ class ActionItemDetector:
                 return []
 
             transcript = window.transcript_for_detection()
-            window.mark_analyzed()
             if not transcript:
+                window.mark_analyzed()
                 return []
             log.info("detecting action items for %s (%d chars)", space_id, len(transcript))
 
@@ -347,6 +357,12 @@ class ActionItemDetector:
             except Exception:
                 log.exception("extraction failed for space %s", space_id)
                 return []
+            # Mark analyzed only AFTER the extraction returns. If a new utterance
+            # re-arms the quiet timer and cancels this task mid-await, marking
+            # earlier would have discarded the window's items permanently; now the
+            # next quiet period simply re-extracts them. The lock above still
+            # prevents a concurrent double-extraction.
+            window.mark_analyzed()
 
             items = parse_action_items(raw, space_id)
             items = [i for i in items if i.confidence >= self._settings.min_confidence]
@@ -383,11 +399,26 @@ class ActionItemDetector:
 
             return items
 
+    def forget_space(self, space_id: str) -> None:
+        """Release all per-space state — called when a meeting ends.
+
+        Without this, a quiet timer armed by the last utterance fires seconds
+        after the meeting is over and proposes work into a dead space, and the
+        window/lock dicts grow one entry per meeting for the daemon's lifetime.
+        """
+        task = self._quiet_tasks.pop(space_id, None)
+        if task is not None:
+            task.cancel()
+        self._windows.pop(space_id, None)
+        self._locks.pop(space_id, None)
+
     async def close(self) -> None:
         """Tear down the quiet timers. The backend is owned by the caller."""
         for task in list(self._quiet_tasks.values()):
             task.cancel()
         self._quiet_tasks.clear()
+        self._windows.clear()
+        self._locks.clear()
 
     # ------------------------------------------------------------------
     # Real extraction — only used when extract_fn is None

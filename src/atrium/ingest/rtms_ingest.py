@@ -343,6 +343,12 @@ class RtmsIngest:
         with self._lock:
             client = self._clients.pop(stream_id, None)
             space_id = self._space_ids.pop(stream_id, stream_id)
+            # Release this meeting's per-space media state. Without this the raw
+            # JPEG deskshare frames (and speaker/hash maps) accrued one meeting's
+            # worth of memory per call for the daemon's lifetime.
+            self._deskshare_buffers.pop(space_id, None)
+            self._last_frame_hash.pop(space_id, None)
+            self._current_speakers.pop(space_id, None)
 
         if client is not None:
             try:
@@ -394,6 +400,9 @@ class RtmsIngest:
             clients = list(self._clients.values())
             self._clients.clear()
             self._space_ids.clear()
+            self._deskshare_buffers.clear()
+            self._last_frame_hash.clear()
+            self._current_speakers.clear()
         for client in clients:
             with contextlib.suppress(Exception):
                 client.leave()

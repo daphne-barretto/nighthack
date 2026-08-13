@@ -213,11 +213,15 @@ class Settings(BaseSettings):
 
     @property
     def team_chat_enabled(self) -> bool:
+        # Every chatbot send addresses a channel via user_jid, so a deployment
+        # missing the channel JID is not actually usable — reporting it as
+        # "configured" while every post silently 500s is worse than off.
         return bool(
             self.zoom_client_id
             and self.zoom_client_secret
             and self.zoom_account_id
             and self.zoom_bot_jid
+            and self.zoom_default_channel_jid
         )
 
     @property
