@@ -72,6 +72,23 @@ _ECHO_MEMORY = 40
 
 
 @dataclass
+class _Proposal:
+    """A countdown a human can resolve early, in either direction.
+
+    A single veto Event could not express "run it now": clearing an Event does
+    not wake anything, so the old Run-now button silently did nothing and the
+    countdown ran its full course anyway.
+    """
+
+    decided: asyncio.Event = field(default_factory=asyncio.Event)
+    decision: str = ""  # "" (timer expired) | "cancel" | "run"
+
+    def resolve(self, decision: str) -> None:
+        self.decision = decision
+        self.decided.set()
+
+
+@dataclass
 class _SpaceState:
     """Everything Atrium knows about one conversation."""
 
@@ -80,7 +97,7 @@ class _SpaceState:
     pending_questions: dict[str, asyncio.Future] = field(default_factory=dict)
     queued: collections.deque[tuple[str, Mode]] = field(default_factory=collections.deque)
     suggestions: dict[str, ActionItem] = field(default_factory=dict)
-    proposals: dict[str, asyncio.Event] = field(default_factory=dict)
+    proposals: dict[str, _Proposal] = field(default_factory=dict)
     frames: collections.deque[bytes] = field(default_factory=lambda: collections.deque(maxlen=4))
     # Text Atrium itself put into the conversation. Zoom feeds the bot's own
     # chat back through RTMS; without this the system answers itself forever.
@@ -114,7 +131,7 @@ class Orchestrator:
 
         self._spaces: dict[str, _SpaceState] = {}
         self._workers: set[asyncio.Task] = set()
-        self._rtms_streams = 0
+
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -154,12 +171,6 @@ class Orchestrator:
     async def backend_health(self) -> dict[str, Any]:
         health = await self._backend.health()
         return {"name": health.name, "ok": health.ok, "detail": health.detail}
-
-    def rtms_stream_count(self) -> int:
-        return self._rtms_streams
-
-    def note_rtms_streams(self, count: int) -> None:
-        self._rtms_streams = count
 
     def space_report(self) -> dict[str, Any]:
         return {
@@ -220,23 +231,27 @@ class Orchestrator:
             )
         )
 
-        # A human replying while Atrium is blocked on a question is answering
-        # that question, not starting a new topic.
-        if self._deliver_reply(state, event.text):
-            return
-
         verdict = triage(
             event.text,
             wake_words=self._settings.wake_words,
             ambient=self._settings.ambient,
         )
 
+        # Being addressed by name outranks everything, including a pending
+        # question. Otherwise "Atrium, do X" spoken while Atrium happens to be
+        # waiting on an answer gets swallowed as the answer — the person asked
+        # for something and, from their side, was simply ignored.
         if verdict.intent is Intent.DIRECT:
             log.info("addressed: %r (%s)", verdict.request[:80], verdict.mode)
             self._spawn(
                 self._handle_request(event.space_id, verdict, requester=event.speaker),
                 name=f"direct-{now_ms()}",
             )
+            return
+
+        # A human replying while Atrium is blocked on a question is answering
+        # that question, not starting a new topic.
+        if self._deliver_reply(state, event.text):
             return
 
         if verdict.intent is Intent.CANDIDATE and verdict.score >= self._settings.min_ambient_score:
@@ -419,6 +434,7 @@ class Orchestrator:
                         workspace=workspace,
                         enforce=self._settings.enforce_guard,
                         allow_risky=self._settings.allow_risky,
+                        connector_mode=self._settings.connector_mode,
                     )
                     harvester = ArtifactHarvester(
                         task.id,
@@ -587,11 +603,12 @@ class Orchestrator:
                 )
 
     async def _propose(self, item: ActionItem) -> None:
-        """Announce, count down in public, then run unless someone objects."""
+        """Announce, count down in public, then run — unless someone cancels,
+        or run immediately if someone taps Run now."""
         state = self._state(item.space_id)
         seconds = max(0, self._settings.veto_seconds)
-        veto = asyncio.Event()
-        state.proposals[item.id] = veto
+        proposal = _Proposal()
+        state.proposals[item.id] = proposal
 
         await self._panel.post_proposal(
             item.space_id,
@@ -603,13 +620,15 @@ class Orchestrator:
         )
 
         deadline = time.monotonic() + seconds
-        while seconds > 0 and not veto.is_set():
+        while seconds > 0 and not proposal.decided.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(veto.wait(), timeout=min(1.0, remaining))
-            if not veto.is_set():
+                await asyncio.wait_for(
+                    proposal.decided.wait(), timeout=min(1.0, remaining)
+                )
+            if not proposal.decided.is_set():
                 await self._panel.update_proposal_countdown(
                     item.space_id,
                     item.id,
@@ -619,9 +638,11 @@ class Orchestrator:
                 )
 
         state.proposals.pop(item.id, None)
-        if veto.is_set():
+        if proposal.decision == "cancel":
             log.info("proposal vetoed: %s", item.title)
             return
+        if proposal.decision == "run":
+            log.info("proposal fast-tracked: %s", item.title)
         await self._do_task(item.space_id, item.brief, title=item.title)
 
     # ── human input ──────────────────────────────────────────────────────────
@@ -632,17 +653,16 @@ class Orchestrator:
         state = self._state(space_id)
 
         if action in ("cancel", "stop"):
-            if (veto := state.proposals.get(target)) is not None:
-                veto.set()
+            if (proposal := state.proposals.get(target)) is not None:
+                proposal.resolve("cancel")
             if (handle := state.running.get(target)) is not None:
                 handle.cancel()
             state.suggestions.pop(target, None)
 
         elif action == "run":
-            if (veto := state.proposals.get(target)) is not None:
-                # "Run now" just collapses the countdown to zero.
-                state.proposals.pop(target, None)
-                veto.clear()
+            if (proposal := state.proposals.get(target)) is not None:
+                # Wakes the countdown immediately; _propose runs the task.
+                proposal.resolve("run")
             if (item := state.suggestions.pop(target, None)) is not None:
                 await self._do_task(space_id, item.brief, title=item.title)
 

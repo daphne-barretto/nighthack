@@ -134,7 +134,20 @@ async def run(args: argparse.Namespace) -> int:
     hub.on_action = orchestrator.handle_panel_action
     hub.on_ask = orchestrator.handle_panel_ask
 
-    rtms = RtmsIngest(bus, settings) if settings.rtms_enabled else None
+    def on_meeting_state(space_id: str, live: bool) -> None:
+        # RTMS stopped (or was interrupted): the meeting is over, so cancel its
+        # running work, drop its state, and forget the panel replay buffer.
+        # Without this, every meeting's state accrued for the daemon's lifetime.
+        if not live:
+            log.info("meeting ended: %s — releasing its state", space_id)
+            orchestrator.end_space(space_id)
+            hub.forget(space_id)
+
+    rtms = (
+        RtmsIngest(bus, settings, on_meeting_state=on_meeting_state)
+        if settings.rtms_enabled
+        else None
+    )
     teamchat = TeamChatIngest(bus, settings)
 
     app = build_app(

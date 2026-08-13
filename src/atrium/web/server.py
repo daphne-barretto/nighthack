@@ -94,12 +94,21 @@ def build_app(
     return app
 
 
+# The panel's assets must never be cached. Zoom's embedded webview held a stale
+# app.js across a deployed fix once, which meant a repaired panel kept failing
+# with last week's bug — the exact "the fix is out but the client runs old code"
+# failure that is indistinguishable from the fix not working.
+_NO_CACHE = "no-store, must-revalidate"
+
+
 def _static_file(name: str, content_type: str):
     async def _serve(_request: web.Request) -> web.StreamResponse:
         path = STATIC_DIR / name
         if not path.is_file():
             raise web.HTTPNotFound()
-        return web.FileResponse(path, headers={"Content-Type": content_type})
+        return web.FileResponse(
+            path, headers={"Content-Type": content_type, "Cache-Control": _NO_CACHE}
+        )
 
     return _serve
 
@@ -116,7 +125,13 @@ async def _healthz(request: web.Request) -> web.Response:
             "backend": await orch.backend_health(),
             "rtms": {
                 "configured": settings.rtms_enabled,
-                "streams": orch.rtms_stream_count(),
+                # Read from the ingest itself — a counter nothing updates is a
+                # health endpoint that lies.
+                "streams": (
+                    request.app["rtms"].stream_count()
+                    if request.app.get("rtms") is not None
+                    else 0
+                ),
             },
             "team_chat_configured": settings.team_chat_enabled,
             "panels": {
@@ -131,7 +146,13 @@ async def _index(request: web.Request) -> web.StreamResponse:
     index = STATIC_DIR / "index.html"
     if not index.is_file():
         return web.Response(text="panel not built", status=404)
-    return web.FileResponse(index, headers={"Content-Type": "text/html; charset=utf-8"})
+    return web.FileResponse(
+        index,
+        headers={
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": _NO_CACHE,
+        },
+    )
 
 
 async def _oauth_redirect(request: web.Request) -> web.Response:

@@ -65,8 +65,14 @@ for _ in $(seq 1 40); do
   fi
   if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
     echo "atrium is up (pid $PID)"
+    # Single-quoted heredoc-free python: no f-string quote nesting, no bash
+    # escaping games (the previous version was a SyntaxError in the success path).
     curl -fsS "http://127.0.0.1:$PORT/healthz" \
-      | "$PYTHON" -c 'import json,sys; d=json.load(sys.stdin); b=d["backend"]; print(f"  backend: {b[\"name\"]} ok={b[\"ok\"]} — {b[\"detail\"]}"); print(f"  rtms:    {d[\"rtms\"]}")'
+      | "$PYTHON" -c 'import json,sys
+d = json.load(sys.stdin)
+b = d["backend"]
+print("  backend:", b["name"], "ok=" + str(b["ok"]), "-", b["detail"])
+print("  rtms:   ", d["rtms"])'
     echo "  logs:    tail -f $LOG"
     exit 0
   fi

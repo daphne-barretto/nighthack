@@ -91,6 +91,9 @@ class Guard:
     workspace: Path
     enforce: bool = True
     allow_risky: bool = False
+    # What connector (MCP) tools may do: "off" | "dry-run" | "live". The
+    # filesystem rules protect the laptop; this protects everything beyond it.
+    connector_mode: str = "dry-run"
     # Symlink-resolved workspace root, computed once. Declared so `slots=True`
     # reserves a slot for it.
     _root: Path = field(init=False, repr=False, compare=False, default=Path("."))
@@ -131,6 +134,19 @@ class Guard:
     def __call__(self, tool_name: str, tool_input: dict) -> GuardDecision:
         name = (tool_name or "").lower()
         payload = tool_input if isinstance(tool_input, dict) else {}
+
+        # Connector tools reach OUTSIDE the machine — Slack channels, GitHub
+        # repos, calendars. The sandbox does not apply out there, so they get
+        # their own gate. In dry-run (the default) the denial reason tells the
+        # agent why, so it can say "connector is in dry-run mode" instead of
+        # silently failing or, worse, silently posting.
+        if name.startswith("mcp__"):
+            if self.connector_mode == "live":
+                return GuardDecision.yes()
+            return self._deny(
+                f"connector call {tool_name} blocked — connector mode is "
+                f"'{self.connector_mode}'. Say what you WOULD have done instead."
+            )
 
         if name in ("bash", "shell", "run_command", "bashoutput"):
             return self._check_shell(str(payload.get("command", "")))
@@ -194,4 +210,5 @@ def build_guard(workspace: Path, settings) -> Guard:
         workspace=Path(workspace),
         enforce=bool(getattr(settings, "enforce_guard", True)),
         allow_risky=bool(getattr(settings, "allow_risky", False)),
+        connector_mode=str(getattr(settings, "connector_mode", "dry-run")),
     )

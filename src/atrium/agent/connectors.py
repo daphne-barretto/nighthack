@@ -187,6 +187,15 @@ def build_mcp_servers(settings: Any) -> dict[str, dict[str, Any]]:
     Unconfigured or unusable connectors are skipped with a reason rather than
     failing the task. A meeting should not stall because Slack has no token.
     """
+    mode = str(getattr(settings, "connector_mode", "dry-run"))
+    if mode == "off":
+        enabled_names = getattr(settings, "connectors", ()) or ()
+        if enabled_names:
+            log.info(
+                "connector mode is 'off' — not attaching %s", ", ".join(enabled_names)
+            )
+        return {}
+
     enabled = getattr(settings, "connectors", ()) or ()
     servers: dict[str, dict[str, Any]] = {}
 

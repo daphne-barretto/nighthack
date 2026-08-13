@@ -145,6 +145,14 @@ class Settings(BaseSettings):
     # "slack,github,notion". Each still needs its own credentials; unconfigured
     # ones are skipped with a warning rather than failing the task.
     connectors_raw: str = Field(default="", alias="ATRIUM_CONNECTORS")
+    # What connector tools may actually DO. The filesystem sandbox protects the
+    # laptop; this protects everything beyond it (Slack channels, GitHub repos).
+    #   off     — connectors are not attached at all
+    #   dry-run — attached, but every call is denied with an explanation the
+    #             agent can relay ("dry-run mode"). The demo-safe default: a live
+    #             demo must never file a real ticket in a real repo by accident.
+    #   live    — calls execute
+    connector_mode: str = Field(default="dry-run", alias="ATRIUM_CONNECTOR_MODE")
 
     slack_bot_token: str = Field(default="", alias="SLACK_BOT_TOKEN")
     slack_team_id: str = Field(default="", alias="SLACK_TEAM_ID")
@@ -180,6 +188,13 @@ class Settings(BaseSettings):
     @property
     def connectors(self) -> tuple[str, ...]:
         return tuple(c.strip().lower() for c in self.connectors_raw.split(",") if c.strip())
+
+    @field_validator("connector_mode")
+    @classmethod
+    def _normalize_connector_mode(cls, value: str) -> str:
+        mode = (value or "").strip().lower()
+        # An unrecognised value must degrade toward safety, not toward live.
+        return mode if mode in ("off", "dry-run", "live") else "dry-run"
 
     @property
     def fast_answer_model(self) -> str:

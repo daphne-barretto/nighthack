@@ -48,12 +48,26 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const el = {};
-for (const id of [
-  'feed', 'empty', 'banner', 'statusbar', 'phase-dot', 'phase-text', 'phase-count',
-  'heard', 'heard-speaker', 'heard-text', 'btn-power', 'power-label',
-  'btn-transcript', 'btn-transcript-close', 'transcript-panel', 'transcript-list',
-  'transcript-empty', 'composer', 'composer-input', 'composer-send',
-]) el[id] = $(id);
+{
+  const missing = [];
+  for (const id of [
+    'feed', 'empty', 'banner', 'statusbar', 'phase-dot', 'phase-text', 'phase-count',
+    'heard', 'heard-speaker', 'heard-text', 'btn-power', 'power-label',
+    'btn-transcript', 'btn-transcript-close', 'transcript-panel', 'transcript-list',
+    'transcript-empty', 'composer', 'composer-input', 'composer-send',
+  ]) {
+    el[id] = $(id);
+    // A missing id must degrade to a dead widget, never a null deref that takes
+    // out boot. A single absent element ('statusbar', once) made setStatus()
+    // throw before connect() ran — the panel rendered and never opened its
+    // socket, in a way every stubbed test happily missed.
+    if (!el[id]) {
+      missing.push(id);
+      el[id] = document.createElement('div');
+    }
+  }
+  if (missing.length) console.error('panel DOM is missing ids:', missing);
+}
 
 // ── Small helpers ────────────────────────────────────────────────────────────
 
@@ -158,14 +172,23 @@ async function initZoom() {
     }
 
     try {
-      const uuid = await zoomSdk.getMeetingUUID();
+      const uuid = await withTimeout(zoomSdk.getMeetingUUID(), 8000, 'getMeetingUUID');
       if (uuid && uuid.meetingUUID) {
         state.space = uuid.meetingUUID;
         // In a breakout room meetingUUID is the *breakout*, which RTMS never
         // publishes to. Keep the parent so the server can fall back to it.
         state.parentUuid = uuid.parentUUID || null;
+        if (state.parentUuid) {
+          banner('Breakout room detected — Atrium hears the main meeting, not this room.');
+        }
       }
     } catch (e) { console.warn('getMeetingUUID failed', e); }
+
+    // Inside Zoom but with no meeting id, everything downstream routes to a
+    // space RTMS never publishes to. Say so instead of failing silently.
+    if (state.space === 'dev-space') {
+      banner('Could not get the meeting ID from Zoom — voice will not route. Try closing and reopening the panel.', 'error');
+    }
 
     try {
       const user = await zoomSdk.getUserContext();
@@ -645,8 +668,11 @@ function wireChrome() {
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 (async () => {
-  wireChrome();
-  setStatus('offline');
+  // Nothing above connect() may be allowed to prevent it from running: a
+  // throw here means a panel that renders, says "Not connected", and retries
+  // nothing — the worst failure mode this file has actually shipped. Twice.
+  try { wireChrome(); } catch (err) { console.error('chrome wiring failed', err); }
+  try { setStatus('offline'); } catch (err) { console.error('status init failed', err); }
 
   // Connect to the server FIRST, before touching the Zoom SDK.
   //

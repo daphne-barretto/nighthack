@@ -64,6 +64,11 @@ class _Slot:
     client: Any
     workspace: Path
     busy: bool = False
+    # The policy for the task CURRENTLY running on this slot. Mutable on purpose:
+    # the client (and its can_use_tool callback) outlives any one task, so the
+    # callback reads whatever guard the active task installed. One slot runs one
+    # task at a time, so there is no race.
+    guard: Guard | None = None
 
 
 class ClaudeBackend(AgentBackend):
@@ -169,25 +174,83 @@ class ClaudeBackend(AgentBackend):
         return client
 
     async def _new_slot(self, index: int) -> _Slot:
-        from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
-
         workspace = self._pool_root / f"slot_{index}"
+        return await self._connect_agent_slot(
+            workspace, model=None, allowed_tools=None, mcp_servers=None
+        )
+
+    async def _connect_agent_slot(
+        self,
+        workspace: Path,
+        *,
+        model: str | None,
+        allowed_tools: list[str] | None,
+        mcp_servers: dict[str, Any] | None,
+    ) -> _Slot:
+        """Connect one agent client with REAL permission enforcement.
+
+        The enforcement point is ``can_use_tool``: the SDK consults it before
+        executing every tool call, and a deny here means the tool does not run.
+        This is not optional decoration — an earlier revision only *labelled*
+        denied calls in the activity feed while ``bypassPermissions`` let them
+        execute anyway, which was proven live by asking the agent to write
+        ``/tmp/atrium_escape_proof.txt`` through the guard: the panel said
+        "blocked" and the file appeared regardless.
+
+        ``permission_mode`` must therefore NOT be ``bypassPermissions`` (which
+        skips the callback entirely).
+        """
+        from claude_agent_sdk import (
+            ClaudeAgentOptions,
+            ClaudeSDKClient,
+            PermissionResultAllow,
+            PermissionResultDeny,
+        )
+
         workspace.mkdir(parents=True, exist_ok=True)
+        slot = _Slot(client=None, workspace=workspace)
+
+        async def can_use_tool(tool_name: str, tool_input: dict, _ctx: Any) -> Any:
+            guard = slot.guard
+            if guard is None:
+                # No task installed a policy — nothing should be running. Fail
+                # closed rather than assume.
+                return PermissionResultDeny(
+                    message="no active task policy", interrupt=False
+                )
+            try:
+                decision = guard(tool_name, dict(tool_input or {}))
+            except Exception:  # noqa: BLE001 - a broken guard must not mean "allowed"
+                log.exception("permission guard raised; denying")
+                return PermissionResultDeny(message="guard error", interrupt=False)
+            if decision.allow:
+                return PermissionResultAllow()
+            log.warning("guard denied %s: %s", tool_name, decision.reason)
+            return PermissionResultDeny(message=decision.reason, interrupt=False)
+
         options = ClaudeAgentOptions(
-            model=self._agent_model,
+            model=model or self._agent_model,
             cwd=str(workspace),
-            allowed_tools=list(DEFAULT_TOOLS),
+            # `tools` restricts which tools EXIST. Deliberately NOT
+            # `allowed_tools`: that is a permission allowlist, and any tool on
+            # it is pre-approved — which SHADOWS can_use_tool, so the guard was
+            # never consulted and "blocked" writes executed anyway. Proven live
+            # before this change: the /tmp escape file appeared twice.
+            tools=list(allowed_tools or DEFAULT_TOOLS),
+            mcp_servers=mcp_servers or {},
             setting_sources=[],
             strict_mcp_config=True,
             # Host skills are irrelevant to a meeting task and cost a turn to
             # load and consider.
             skills=[],
-            permission_mode="bypassPermissions",
+            # "default" so every tool call routes through can_use_tool.
+            permission_mode="default",
+            can_use_tool=can_use_tool,
             include_partial_messages=True,
         )
-        client = ClaudeSDKClient(options=options)
-        await client.connect()
-        return _Slot(client=client, workspace=workspace)
+        slot.client = ClaudeSDKClient(options=options)
+        await slot.client.connect()
+        return slot
 
     # -- the fast path ------------------------------------------------------
 
@@ -294,11 +357,17 @@ class ClaudeBackend(AgentBackend):
             allowed_tools is not None and list(allowed_tools) != DEFAULT_TOOLS
         )
         if needs_custom or model not in (None, self._agent_model):
-            slot = await self._new_custom_slot(workspace, model, allowed_tools, mcp_servers)
+            slot = await self._connect_agent_slot(
+                workspace, model=model, allowed_tools=allowed_tools, mcp_servers=mcp_servers
+            )
+            slot.busy = True
             throwaway = True
         else:
             slot, throwaway = await self._acquire()
 
+        # Install the task's policy BEFORE any tool can run. From here until
+        # release, can_use_tool consults exactly this guard.
+        slot.guard = guard
         try:
             # Tell the caller where work will actually land — with a pooled slot
             # that is the slot's own directory, not the one it asked for.
@@ -306,35 +375,9 @@ class ClaudeBackend(AgentBackend):
             async for event in self._drive(slot, prompt, system, guard, budget_seconds):
                 yield event
         finally:
+            slot.guard = None
             # The caller's workspace is wherever the slot actually worked.
             await self._release(slot, throwaway)
-
-    async def _new_custom_slot(
-        self,
-        workspace: Path,
-        model: str | None,
-        allowed_tools: list[str] | None,
-        mcp_servers: dict[str, Any] | None,
-    ) -> _Slot:
-        from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
-
-        workspace.mkdir(parents=True, exist_ok=True)
-        options = ClaudeAgentOptions(
-            model=model or self._agent_model,
-            cwd=str(workspace),
-            allowed_tools=list(allowed_tools or DEFAULT_TOOLS),
-            mcp_servers=mcp_servers or {},
-            setting_sources=[],
-            strict_mcp_config=True,
-            # Host skills are irrelevant to a meeting task and cost a turn to
-            # load and consider.
-            skills=[],
-            permission_mode="bypassPermissions",
-            include_partial_messages=True,
-        )
-        client = ClaudeSDKClient(options=options)
-        await client.connect()
-        return _Slot(client=client, workspace=workspace)
 
     async def _drive(
         self,
